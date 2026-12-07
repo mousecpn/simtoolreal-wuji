@@ -1,0 +1,31 @@
+# Original Isaac Gym task; retain its reset distribution and reward semantics.
+defaults:
+  - SimToolRealLSTMAsymmetric
+  - _self_
+
+env:
+  objectName: handle_head_primitives
+  handleHeadTypes: [marker]
+  numAssetsPerType: 1
+  randomizeAssetOrder: false
+
+  # No DR, as requested. Task reset/goal sampling remains inherited unchanged.
+  useObsDelay: false
+  useActionDelay: false
+  useObjectStateDelayNoise: false
+  objectStateXyzNoiseStd: 0.0
+  objectStateRotationNoiseDegrees: 0.0
+  objectScaleNoiseMultiplierRange: [1.0, 1.0]
+  jointVelocityObsNoiseStd: 0.0
+  forceScale: 0.0
+  torqueScale: 0.0
+  linVelImpulseScale: 0.0
+  angVelImpulseScale: 0.0
+
+  # Training does not need camera rendering; physics is unchanged.
+  enableCameraSensors: false
+  capture_video: false
+  capture_viewer: false
+
+task:
+  randomize: false

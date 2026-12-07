@@ -1,0 +1,21 @@
+# Native rl_games SAPG overlay on the original asymmetric recurrent PPO config.
+defaults:
+  - SimToolRealLSTMAsymmetricPPO
+  - _self_
+
+params:
+  network:
+    space:
+      continuous:
+        fixed_sigma: coef_cond
+  config:
+    name: 0_gym_marker_sapg
+    max_epochs: 40000
+    save_frequency: 2000
+    use_others_experience: lf
+    off_policy_ratio: 1.0
+    expl_type: mixed_expl_learn_param
+    expl_reward_type: entropy
+    expl_reward_coef_embd_size: 32
+    expl_reward_coef_scale: 0.002
+    expl_coef_block_size: 4096
