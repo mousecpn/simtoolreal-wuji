@@ -1,11 +1,14 @@
 """Numerical and integration-boundary checks for the two independent ablations."""
 import unittest,copy
+from unittest import mock
 import isaacgym
 import torch
 from torch import nn
 from .simbav2 import Backbone,HyperDense,project_weights,SimbaBuilder
 from .twohot import TwoHot,symlog,symexp,TwoHotBuilder,TwoHotModel
 from .agents import AblationAgent
+from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
+from isaacgymenvs.tasks.simtoolreal.env import SimToolReal
 from rl_games.algos_torch import model_builder
 from rl_games.common.datasets import PPODataset
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
@@ -111,5 +114,109 @@ class Tests(unittest.TestCase):
         self.assertLess(float(out['values'].max()),100.) # no accidental RMS denormalization
         state=copy.deepcopy(m.state_dict());m.load_state_dict(state,strict=True)
 
+
+    def test_lifted_state_ring_buffer_wraparound_and_sampling(self):
+        buf=LiftedStateRingBuffer(capacity=4,num_dofs=3,device='cpu',min_size_to_sample=3)
+        self.assertFalse(buf.can_sample())
+        def make(vals):
+            n=len(vals);v=torch.tensor(vals,dtype=torch.float32)
+            return v[:,None].repeat(1,3),v[:,None].repeat(1,3)+10.,v[:,None].repeat(1,7)+20.,v[:,None]+0.38
+        buf.add(*make([1.,2.]))
+        self.assertFalse(buf.can_sample());self.assertEqual(buf.size,2);self.assertEqual(buf.write_idx,2)
+        buf.add(*make([3.,4.]))
+        self.assertTrue(buf.can_sample());self.assertEqual(buf.size,4);self.assertEqual(buf.write_idx,0)
+        buf.add(*make([5.,6.]))
+        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(4,2,6))
+        torch.testing.assert_close(buf.dof_pos[:,0],torch.tensor([5.,6.,3.,4.]))
+        buf.add(*make([7.,8.,9.,10.,11.,12.]))
+        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(4,0,12))
+        torch.testing.assert_close(buf.dof_pos[:,0],torch.tensor([9.,10.,11.,12.]))
+        dp,pt,op,tz=buf.sample(5)
+        self.assertEqual((dp.shape,pt.shape,op.shape,tz.shape),((5,3),(5,3),(5,7),(5,1)))
+        self.assertTrue(bool(((dp[:,0]>=9.)&(dp[:,0]<=12.)).all()))
+
+    def test_mixed_reset_enrollment_and_inhand_reset(self):
+        env=object.__new__(SimToolRealMixedReset)
+        env.device=torch.device('cpu');env.num_environments=4;env.num_hand_arm_dofs=3
+        env.cfg={'env':{'tableObjectZOffset':0.25}}
+        env.lifting_bonus_threshold=0.15
+        env.mixed_reset_prob=1.0;env.mixed_reset_buffer_capacity=16;env.mixed_reset_min_buffer_size=1
+        env.mixed_reset_min_stable_steps=2;env.mixed_reset_max_lin_vel=0.25;env.mixed_reset_max_ang_vel=2.0
+        env.mixed_reset_max_fingertip_dist=0.10;env.mixed_reset_min_close_fingertips=2;env.mixed_reset_max_add_per_step=128
+        env.mixed_reset_buffer=LiftedStateRingBuffer(16,3,env.device,1)
+        env.stable_lift_steps=torch.zeros(4,dtype=torch.long)
+        env.episode_from_inhand=torch.tensor([False,True,False,False])
+        env.prev_ep_from_inhand=torch.zeros(4,dtype=torch.bool)
+        env.prev_ep_return=torch.zeros(4);env.cur_ep_return=torch.tensor([12.5,0.,0.,0.])
+        env.has_finished_ep=torch.zeros(4,dtype=torch.bool)
+        env.prev_episode_successes=torch.zeros(4)
+        env.arm_hand_dof_lower_limits=torch.tensor([-1.,-1.,-1.])
+        env.arm_hand_dof_upper_limits=torch.tensor([1.,1.,1.])
+        env.table_init_state=torch.zeros(4,13);env.table_init_state[:,2]=0.38
+        env.object_init_state=torch.zeros(4,13);env.object_init_state[:,2]=0.63
+        env.goal_states=torch.zeros(4,7);env.goal_states[:,2]=0.70
+        env.root_state_tensor=torch.zeros(12,13)
+        env.object_indices=torch.tensor([0,1,2,3])
+        env.table_indices=torch.tensor([4,5,6,7])
+        env.goal_object_indices=torch.tensor([8,9,10,11])
+        env.robot_indices=torch.tensor([0,1,2,3],dtype=torch.int32)
+        env.arm_hand_dof_pos=torch.tensor([[0.4,-0.3,1.5],[0.1,0.1,0.1],[0.2,0.2,0.2],[0.3,0.3,0.3]])
+        env.arm_hand_dof_vel=torch.ones(4,3)
+        env.prev_targets=torch.tensor([[0.5,-0.2,0.8],[0.,0.,0.],[0.,0.,0.],[0.,0.,0.]])
+        env.cur_targets=torch.zeros(4,3)
+        env.lifted_object=torch.ones(4,dtype=torch.bool)
+        env.reset_buf=torch.zeros(4,dtype=torch.long)
+        env.rew_buf=torch.ones(4)
+        env.extras={}
+        env.object_pos=torch.zeros(4,3);env.object_pos[:,2]=0.80
+        env.object_linvel=torch.zeros(4,3);env.object_linvel[2,0]=0.5 # env 2 too fast
+        env.object_angvel=torch.zeros(4,3)
+        env.curr_fingertip_distances=torch.full((4,5),0.05)
+        env.curr_fingertip_distances[3,1:]=0.25 # env 3 only 1 close fingertip
+        env.root_state_tensor[env.object_indices,2]=0.80
+        env.root_state_tensor[env.object_indices,6]=1.0
+        env.table_init_state[0,2]=0.39
+        env.sim=object();env.gym=mock.MagicMock()
+        env._mixed_reset_ready=True
+
+        def fake_post(self_arg): pass
+        def fake_reset(self_arg,env_ids,**kw):
+            self_arg.lifted_object[env_ids]=False
+            self_arg.arm_hand_dof_pos[env_ids]=0.
+            self_arg.prev_targets[env_ids]=0.
+            self_arg.cur_targets[env_ids]=0.
+            self_arg.table_init_state[env_ids,2]=0.38
+            self_arg.object_init_state[env_ids,2]=0.63
+            self_arg.goal_states[env_ids,2]=0.65
+        def fake_clip(self_arg,env_ids):
+            floor=self_arg.object_init_state[env_ids,2]-0.05+self_arg.lifting_bonus_threshold
+            self_arg.goal_states[env_ids,2]=torch.maximum(self_arg.goal_states[env_ids,2],floor)
+
+        with mock.patch.object(SimToolReal,'post_physics_step',fake_post), \
+             mock.patch.object(SimToolReal,'reset_idx',fake_reset), \
+             mock.patch.object(SimToolReal,'_clip_goal_z',fake_clip):
+            env.post_physics_step()
+            self.assertEqual(env.mixed_reset_buffer.size,0)
+            self.assertEqual(env.stable_lift_steps.tolist(),[1,0,0,0])
+            env.post_physics_step()
+            self.assertEqual(env.mixed_reset_buffer.size,1) # only env 0 enrolled
+            self.assertEqual(env.stable_lift_steps.tolist(),[2,0,0,0])
+            env.post_physics_step()
+            self.assertEqual(env.mixed_reset_buffer.size,1) # enrolled once at min_stable_steps
+
+            env.reset_idx(torch.tensor([0]))
+            self.assertTrue(bool(env.episode_from_inhand[0]))
+            self.assertTrue(bool(env.lifted_object[0]))
+            self.assertEqual(float(env.prev_ep_return[0]),15.5) # 12.5 + 3 steps * 1.0
+            self.assertEqual(float(env.cur_ep_return[0]),0.0)
+            torch.testing.assert_close(env.arm_hand_dof_pos[0],torch.tensor([0.4,-0.3,1.0]))
+            torch.testing.assert_close(env.prev_targets[0],torch.tensor([0.5,-0.2,0.8]))
+            torch.testing.assert_close(env.cur_targets[0],torch.tensor([0.5,-0.2,0.8]))
+            torch.testing.assert_close(env.arm_hand_dof_vel[0],torch.zeros(3))
+            torch.testing.assert_close(env.root_state_tensor[env.object_indices[0],7:13],torch.zeros(6))
+            self.assertAlmostEqual(float(env.table_init_state[0,2]),0.39,places=5)
+            self.assertAlmostEqual(float(env.object_init_state[0,2]),0.64,places=5)
+            self.assertGreaterEqual(float(env.goal_states[0,2]),0.64-0.05+0.15-1e-6)
+            env.gym.set_dof_position_target_tensor_indexed.assert_called_once()
 
 if __name__=='__main__':unittest.main()

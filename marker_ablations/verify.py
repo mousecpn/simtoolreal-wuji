@@ -5,7 +5,7 @@ from pathlib import Path
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument('--variant',choices=['simbav2','twohot'],required=True)
+    p.add_argument('--variant',choices=['simbav2','twohot','twohot_mixed_reset'],required=True)
     p.add_argument('--run',type=Path,required=True)
     args=p.parse_args();run=args.run.resolve()
     import isaacgym
@@ -91,10 +91,17 @@ def main():
         task_and_remaining_hyperparameters_match_mlp=True,critic_losses=[x.value for x in loss],
         max_hyper_weight_norm_error=maximum_norm_error,
         native_task_source_sha256=hashlib.sha256((root/'isaacgymenvs/tasks/simtoolreal/env.py').read_bytes()).hexdigest())
-    if args.variant=='twohot':
+    if args.variant in ('twohot','twohot_mixed_reset'):
         sats=e.Scalars('twohot/target_saturation_fraction')
         assert sats and max(x.value for x in sats)==0.
         report['max_target_saturation_fraction']=max(x.value for x in sats)
+    if args.variant=='twohot_mixed_reset':
+        buf_sz=e.Scalars('mixed_reset/buffer_size/frame')
+        inhand_frac=e.Scalars('mixed_reset/active_inhand_fraction/frame')
+        assert buf_sz and all(torch.isfinite(torch.tensor(x.value)) for x in buf_sz)
+        assert inhand_frac and all(torch.isfinite(torch.tensor(x.value)) for x in inhand_frac)
+        report['mixed_reset_buffer_size_last']=buf_sz[-1].value
+        report['mixed_reset_inhand_fraction_last']=inhand_frac[-1].value
     (run/'ablation_validation.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report,indent=2))
 

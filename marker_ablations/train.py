@@ -13,6 +13,10 @@ def setup(variant):
     model_builder.register_network('marker_simbav2',SimbaBuilder)
     model_builder.register_network('marker_twohot',TwoHotBuilder)
     model_builder.register_model('marker_twohot_value',TwoHotModel)
+    if variant=='twohot_mixed_reset':
+        import isaacgymenvs.tasks
+        from .mixed_reset import SimToolRealMixedReset
+        isaacgymenvs.tasks.isaacgym_task_map['SimToolReal']=SimToolRealMixedReset
     native_runner=torch_runner.Runner
     class VariantRunner(native_runner):
         def __init__(self,*args,**kwargs):
@@ -23,7 +27,7 @@ def setup(variant):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--variant',choices=['simbav2','twohot'],required=True)
+    parser.add_argument('--variant',choices=['simbav2','twohot','twohot_mixed_reset'],required=True)
     args,hydra_args=parser.parse_known_args()
     # Required by the original Preview 4 runtime.
     import isaacgym
@@ -50,11 +54,14 @@ def main():
         assert 'rnn' not in cfg.train.params.network
         from isaacgymenvs.train import launch_rlg_hydra
         out=Path(HydraConfig.get().runtime.output_dir)
-        (out/'variant.json').write_text(json.dumps(dict(variant=args.variant,
+        meta=dict(variant=args.variant,
             epochs=cfg.train.params.config.max_epochs,num_envs=cfg.task.env.numEnvs,
-            native_task='isaacgymenvs.tasks.simtoolreal.env.SimToolReal',
+            native_task='marker_ablations.mixed_reset.SimToolRealMixedReset' if args.variant=='twohot_mixed_reset' else 'isaacgymenvs.tasks.simtoolreal.env.SimToolReal',
             critic='scalar native loss' if args.variant=='simbav2' else 'symlog two-hot cross-entropy, 255 bins [-20,20]',
-            official_simbav2_commit='86899c277cdc697b2b02d827243de1ea93f20a1d'),indent=2)+'\n')
+            official_simbav2_commit='86899c277cdc697b2b02d827243de1ea93f20a1d')
+        if args.variant=='twohot_mixed_reset':
+            meta['mixed_reset']=dict(prob=0.4,capacity=8192,min_buffer_size=256,min_stable_steps=15)
+        (out/'variant.json').write_text(json.dumps(meta,indent=2)+'\n')
         launch_rlg_hydra(cfg)
     launch()
 

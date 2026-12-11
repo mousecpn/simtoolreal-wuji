@@ -57,7 +57,7 @@ class AblationAgent(a2c_continuous.A2CAgent):
             project_weights(self.model);project_weights(self.central_value_net.model)
 
     def prepare_dataset(self,batch_dict,train_value_mean_std=True):
-        if self.variant=='twohot':
+        if self.variant in ('twohot', 'twohot_mixed_reset'):
             # Preserve actual GAE returns BEFORE native running-value
             # normalization/clipping. Actor auxiliary value loss keeps its
             # original normalized targets; categorical critic gets raw ones.
