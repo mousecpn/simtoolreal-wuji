@@ -14,8 +14,12 @@ set -euo pipefail
 repo=/home/ps2338/simtoolreal-marker-ablations
 runtime=/home/ps2338/.conda/envs/dexanytwist
 python_bin=/home/ps2338/simtoolreal-gym-marker/.venv/bin/python
-variant="${1:?simbav2, twohot, twohot_10, or twohot_mixed_reset}"
-[[ "$variant" == simbav2 || "$variant" == twohot || "$variant" == twohot_10 || "$variant" == twohot_mixed_reset ]] || exit 2
+variant="${1:?variant required}"
+case "$variant" in
+  simbav2|twohot|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3) ;;
+  *) echo "Unknown variant: $variant" >&2; exit 2 ;;
+esac
+
 out="/home/ps2338/simtoolreal/outputs/isaacgym_marker_ablations_20261211/${variant}-${SLURM_JOB_ID}"
 mkdir -p "$out/tmp" "$out/torch_extensions"
 cd "$repo"
@@ -36,23 +40,42 @@ common=(headless=true
   force_render=false capture_video=false wandb_activate=false seed=42
   hydra.job.chdir=true hydra.output_subdir=.hydra)
 
+case "$variant" in
+  mlp_envs8192)
+    smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1
+      train.params.config.expl_coef_block_size=24 train.params.config.minibatch_size=384
+      train.params.config.central_value_config.minibatch_size=384)
+    full_args=(task.env.numEnvs=8192 train.params.config.max_epochs=5000)
+    contract_ckpt=()
+    ;;
+  mlp_fasttd3)
+    smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1
+      +fasttd3.batch_size=1024 +fasttd3.buffer_size=8192 +fasttd3.learning_starts=512 +fasttd3.num_updates=4)
+    full_args=(task.env.numEnvs=4096 train.params.config.max_epochs=5000)
+    contract_ckpt=()
+    ;;
+  *)
+    smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1
+      train.params.config.expl_coef_block_size=16 train.params.config.minibatch_size=1536
+      train.params.config.central_value_config.minibatch_size=1536)
+    full_args=(task.env.numEnvs=24576 train.params.config.max_epochs=5000)
+    contract_ckpt=(--checkpoint-root "$out/smoke")
+    ;;
+esac
+
 # Verify the real GPU training path before consuming the full experiment budget.
-"$python_bin" -u -m marker_ablations.train --variant "$variant" "${common[@]}" task.env.numEnvs=96 \
-  train.params.config.max_epochs=2 train.params.config.save_frequency=1 \
-  train.params.config.expl_coef_block_size=16 train.params.config.minibatch_size=1536 \
-  train.params.config.central_value_config.minibatch_size=1536 \
+"$python_bin" -u -m marker_ablations.train --variant "$variant" "${common[@]}" "${smoke_args[@]}" \
   "hydra.run.dir=$out/smoke" "+train.params.config.train_dir=$out/smoke/models" \
   > "$out/smoke.log" 2>&1
 "$python_bin" scripts/check_isaacgym_marker.py --out "$out/contracts" \
-  --checkpoint-root "$out/smoke" > "$out/contracts.log" 2>&1
+  "${contract_ckpt[@]}" > "$out/contracts.log" 2>&1
 test -f "$out/contracts/validation.json"
 "$python_bin" -m unittest marker_ablations.test_ablations -v > "$out/unit-tests.log" 2>&1
 "$python_bin" -m marker_ablations.verify --variant "$variant" --run "$out/smoke" > "$out/verify.log" 2>&1
 
 train_started=$(date +%s)
-"$python_bin" -u -m marker_ablations.train --variant "$variant" "${common[@]}" task.env.numEnvs=24576 \
-  train.params.config.max_epochs=5000 "hydra.run.dir=$out/train" \
-  "+train.params.config.train_dir=$out/train/models"
+"$python_bin" -u -m marker_ablations.train --variant "$variant" "${common[@]}" "${full_args[@]}" \
+  "hydra.run.dir=$out/train" "+train.params.config.train_dir=$out/train/models"
 train_finished=$(date +%s)
 echo "$((train_finished-train_started))" > "$out/training_elapsed_seconds.txt"
 "$python_bin" - "$out/train" <<'PY'

@@ -8,6 +8,13 @@ from .simbav2 import Backbone,HyperDense,project_weights,SimbaBuilder
 from .twohot import TwoHot,symlog,symexp,TwoHotBuilder,TwoHotModel,TwoHotModel10
 from .agents import AblationAgent
 from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
+from .fasttd3 import (
+    EmpiricalNormalizer,
+    FastTD3Actor,
+    FastTD3Critic,
+    FastTD3ReplayBuffer,
+    project_c51_distribution,
+)
 from isaacgymenvs.tasks.simtoolreal.env import SimToolReal
 from rl_games.algos_torch import model_builder
 from rl_games.common.datasets import PPODataset
@@ -243,5 +250,68 @@ class Tests(unittest.TestCase):
         self.assertTrue(torch.isfinite(out['values']).all())
         torch.testing.assert_close(out['values'],m.codec.decode(out['logits']))
         state=copy.deepcopy(m.state_dict());m.load_state_dict(state,strict=True)
+
+    def test_fasttd3_c51_projection_and_bounds(self):
+        support=torch.linspace(-10.,150.,101)
+        next_probs=torch.zeros(3,101)
+        next_probs[0,50]=1.0
+        next_probs[1,20]=0.4;next_probs[1,60]=0.6
+        next_probs[2,100]=1.0
+        rewards=torch.tensor([5.0,-2.0,100.0])
+        terminated=torch.tensor([0.0,1.0,0.0])
+        target_probs,sat=project_c51_distribution(next_probs,rewards,terminated,0.99,support,-10.,150.)
+        torch.testing.assert_close(target_probs.sum(-1),torch.ones(3),atol=1e-5,rtol=1e-5)
+        self.assertTrue(bool((target_probs>=0).all()))
+        self.assertGreater(float(sat),0.0)
+        # Non-saturated row 0 and terminated row 1 should match exact Bellman mean
+        exp=(target_probs*support).sum(-1)
+        raw_exp=rewards+(1.0-terminated)*0.99*(next_probs*support).sum(-1)
+        torch.testing.assert_close(exp[:2],raw_exp[:2],atol=1e-4,rtol=1e-4)
+        self.assertAlmostEqual(float(exp[2]),150.0,places=4)
+        # Edge case l == u (exact atom hit)
+        exact_probs=torch.zeros(1,101);exact_probs[0,0]=1.0
+        tp_exact,sat_exact=project_c51_distribution(exact_probs,torch.tensor([-10.0]),torch.tensor([1.0]),0.99,support,-10.,150.)
+        torch.testing.assert_close(tp_exact,exact_probs)
+        self.assertEqual(float(sat_exact),0.0)
+
+    def test_fasttd3_replay_buffer_and_models(self):
+        buf=FastTD3ReplayBuffer(capacity=4,obs_dim=5,state_dim=7,act_dim=3,device='cpu')
+        def make_batch(vals):
+            n=len(vals);v=torch.tensor(vals,dtype=torch.float32)
+            return (v[:,None].repeat(1,5),v[:,None].repeat(1,5)+1.,v[:,None].repeat(1,7)+2.,
+                    v[:,None].repeat(1,7)+3.,torch.tanh(v[:,None].repeat(1,3)*0.1),v,torch.zeros(n))
+        buf.add(*make_batch([1.,2.,3.]))
+        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(3,3,3))
+        buf.add(*make_batch([4.,5.]))
+        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(4,1,5))
+        torch.testing.assert_close(buf.rewards,torch.tensor([5.,2.,3.,4.]))
+        buf.add(*make_batch([6.,7.,8.,9.,10.]))
+        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(4,0,10))
+        torch.testing.assert_close(buf.rewards,torch.tensor([7.,8.,9.,10.]))
+        sample=buf.sample(6)
+        self.assertEqual(sample['obs'].shape,(6,5))
+        self.assertEqual(sample['states'].shape,(6,7))
+        self.assertEqual(sample['actions'].shape,(6,3))
+
+        norm=EmpiricalNormalizer((5,),clip=5.0)
+        x=torch.randn(16,5)*3.0+10.0
+        out_n=norm(x,update=True)
+        self.assertTrue(bool((out_n.abs()<=5.0+1e-6).all()))
+        self.assertTrue(torch.isfinite(out_n).all())
+
+        actor=FastTD3Actor(5,3,hidden_dims=(32,32))
+        critic=FastTD3Critic(7,3,num_atoms=101,v_min=-10.,v_max=150.)
+        act=actor(out_n)
+        self.assertEqual(act.shape,(16,3))
+        self.assertTrue(bool((act.abs()<=1.0+1e-6).all()))
+        q1_l,q2_l=critic(torch.randn(16,7),act.detach())
+        q1_v,q2_v=critic.q_values(torch.randn(16,7),act)
+        self.assertEqual((q1_l.shape,q2_l.shape,q1_v.shape,q2_v.shape),((16,101),(16,101),(16,1),(16,1)))
+        loss=q1_l.square().mean()+q2_l.square().mean()-0.5*(q1_v+q2_v).mean()
+        loss.backward()
+        self.assertTrue(all(torch.isfinite(param.grad).all() for param in actor.parameters() if param.grad is not None))
+        self.assertTrue(all(torch.isfinite(param.grad).all() for param in critic.parameters() if param.grad is not None))
+        actor_sd=copy.deepcopy(actor.state_dict());actor.load_state_dict(actor_sd,strict=True)
+        critic_sd=copy.deepcopy(critic.state_dict());critic.load_state_dict(critic_sd,strict=True)
 
 if __name__=='__main__':unittest.main()
