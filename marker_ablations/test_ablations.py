@@ -5,7 +5,7 @@ import isaacgym
 import torch
 from torch import nn
 from .simbav2 import Backbone,HyperDense,project_weights,SimbaBuilder
-from .twohot import TwoHot,symlog,symexp,TwoHotBuilder,TwoHotModel
+from .twohot import TwoHot,symlog,symexp,TwoHotBuilder,TwoHotModel,TwoHotModel10
 from .agents import AblationAgent
 from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
 from isaacgymenvs.tasks.simtoolreal.env import SimToolReal
@@ -218,5 +218,30 @@ class Tests(unittest.TestCase):
             self.assertAlmostEqual(float(env.object_init_state[0,2]),0.64,places=5)
             self.assertGreaterEqual(float(env.goal_states[0,2]),0.64-0.05+0.15-1e-6)
             env.gym.set_dof_position_target_tensor_indexed.assert_called_once()
+
+
+    def test_twohot_10_support_and_model(self):
+        codec=TwoHot(bins=255,low=-10.,high=10.)
+        self.assertEqual((float(codec.support[0]),float(codec.support[-1])),(-10.,10.))
+        z=torch.tensor([-10.,-3.4,-0.05,0.,0.05,3.4,10.])
+        target=codec.encode(symexp(z))
+        torch.testing.assert_close(target.sum(-1),torch.ones(len(z)))
+        self.assertTrue(bool(((target>0).sum(-1)<=2).all()))
+        torch.testing.assert_close((target*codec.support).sum(-1),z,atol=3e-6,rtol=1e-5)
+        self.assertTrue(bool(torch.isfinite(codec.encode(torch.tensor([-1e30,1e30]))).all()))
+
+        model_builder.register_network('marker_twohot',TwoHotBuilder)
+        model_builder.register_model('marker_twohot_value_10',TwoHotModel10)
+        p=spec();p.pop('space');p['name']='marker_twohot';p['central_value']=True
+        m=model_builder.ModelBuilder().load(dict(model=dict(name='marker_twohot_value_10'),network=p)).build(
+            dict(actions_num=3,input_shape=(12,),value_size=1,num_seqs=1,
+                 normalize_input=True,normalize_value=True,type='extra_param',coef_ids=torch.tensor([50.,0.]),coef_id_idx=11))
+        self.assertEqual((float(m.codec.support[0]),float(m.codec.support[-1])),(-10.,10.))
+        m.eval()
+        obs=torch.cat([torch.randn(4,11),torch.zeros(4,1)],1)
+        out=m(dict(obs=obs,is_train=False))
+        self.assertTrue(torch.isfinite(out['values']).all())
+        torch.testing.assert_close(out['values'],m.codec.decode(out['logits']))
+        state=copy.deepcopy(m.state_dict());m.load_state_dict(state,strict=True)
 
 if __name__=='__main__':unittest.main()

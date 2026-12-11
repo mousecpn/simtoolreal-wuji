@@ -35,7 +35,10 @@ class DistributionalCentralValue(central_value.CentralValueTrain):
         raw=self.dataset.values_dict['raw_returns']
         if self.writter is not None:
             from .twohot import symlog
-            rate=(symlog(raw).abs()>20).float().mean()
+            support=self.model.codec.support
+            low,high=float(support[0]),float(support[-1])
+            z=symlog(raw)
+            rate=((z<low)|(z>high)).float().mean()
             self.writter.add_scalar('twohot/target_saturation_fraction',float(rate),self.frame)
             self.writter.add_scalar('twohot/absolute_raw_return_max',float(raw.abs().max()),self.frame)
         return super().train_net()
@@ -57,7 +60,7 @@ class AblationAgent(a2c_continuous.A2CAgent):
             project_weights(self.model);project_weights(self.central_value_net.model)
 
     def prepare_dataset(self,batch_dict,train_value_mean_std=True):
-        if self.variant in ('twohot', 'twohot_mixed_reset'):
+        if self.variant in ('twohot', 'twohot_10', 'twohot_mixed_reset'):
             # Preserve actual GAE returns BEFORE native running-value
             # normalization/clipping. Actor auxiliary value loss keeps its
             # original normalized targets; categorical critic gets raw ones.

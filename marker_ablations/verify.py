@@ -5,7 +5,7 @@ from pathlib import Path
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument('--variant',choices=['simbav2','twohot','twohot_mixed_reset'],required=True)
+    p.add_argument('--variant',choices=['simbav2','twohot','twohot_10','twohot_mixed_reset'],required=True)
     p.add_argument('--run',type=Path,required=True)
     args=p.parse_args();run=args.run.resolve()
     import isaacgym
@@ -15,12 +15,13 @@ def main():
     from omegaconf import OmegaConf
     from rl_games.algos_torch import model_builder
     from .simbav2 import SimbaBuilder,HyperDense
-    from .twohot import TwoHotBuilder,TwoHotModel
+    from .twohot import TwoHotBuilder,TwoHotModel,TwoHotModel10
     root=Path(__file__).resolve().parents[1]
     torch.set_num_threads(4)
     model_builder.register_network('marker_simbav2',SimbaBuilder)
     model_builder.register_network('marker_twohot',TwoHotBuilder)
     model_builder.register_model('marker_twohot_value',TwoHotModel)
+    model_builder.register_model('marker_twohot_value_10',TwoHotModel10)
     actual=OmegaConf.to_container(OmegaConf.load(run/'.hydra/config.yaml'),resolve=True)
     with initialize_config_dir(config_dir=str(root/'isaacgymenvs/cfg'),version_base='1.1'):
         baseline=OmegaConf.to_container(compose(config_name='config',overrides=[
@@ -42,7 +43,8 @@ def main():
     else:
         assert ac['network']==bc['network'],'Two-hot changed the actor network'
         assert ac['config']['central_value_config']['network']['name']=='marker_twohot'
-        assert ac['config']['central_value_config'].pop('model')==dict(name='marker_twohot_value')
+        expected_model='marker_twohot_value_10' if args.variant=='twohot_10' else 'marker_twohot_value'
+        assert ac['config']['central_value_config'].pop('model')==dict(name=expected_model)
         ac['config']['central_value_config']['network']['name']=bc['config']['central_value_config']['network']['name']
     assert ac==bc,'Unexpected change in training hyperparameters'
     params=actual['train']['params']
@@ -78,6 +80,9 @@ def main():
         assert not hasattr(critic,'codec'),'Simba architecture ablation also changed critic objective'
     else:
         assert critic_out['logits'].shape==(6,255)
+        expected_low=-10.0 if args.variant=='twohot_10' else -20.0
+        expected_high=10.0 if args.variant=='twohot_10' else 20.0
+        assert float(critic.codec.support[0])==expected_low and float(critic.codec.support[-1])==expected_high
         torch.testing.assert_close(critic_out['values'],critic.codec.decode(critic_out['logits']))
         assert not any(isinstance(m,HyperDense) for m in actor.modules())
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
@@ -91,10 +96,12 @@ def main():
         task_and_remaining_hyperparameters_match_mlp=True,critic_losses=[x.value for x in loss],
         max_hyper_weight_norm_error=maximum_norm_error,
         native_task_source_sha256=hashlib.sha256((root/'isaacgymenvs/tasks/simtoolreal/env.py').read_bytes()).hexdigest())
-    if args.variant in ('twohot','twohot_mixed_reset'):
+    if args.variant in ('twohot','twohot_10','twohot_mixed_reset'):
         sats=e.Scalars('twohot/target_saturation_fraction')
         assert sats and max(x.value for x in sats)==0.
         report['max_target_saturation_fraction']=max(x.value for x in sats)
+        report['support_low']=float(critic.codec.support[0])
+        report['support_high']=float(critic.codec.support[-1])
     if args.variant=='twohot_mixed_reset':
         buf_sz=e.Scalars('mixed_reset/buffer_size/frame')
         inhand_frac=e.Scalars('mixed_reset/active_inhand_fraction/frame')

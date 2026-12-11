@@ -7,12 +7,13 @@ import sys,json
 def setup(variant):
     from rl_games.algos_torch import model_builder
     from .simbav2 import SimbaBuilder
-    from .twohot import TwoHotBuilder,TwoHotModel
+    from .twohot import TwoHotBuilder,TwoHotModel,TwoHotModel10
     from .agents import AblationAgent
     from rl_games import torch_runner
     model_builder.register_network('marker_simbav2',SimbaBuilder)
     model_builder.register_network('marker_twohot',TwoHotBuilder)
     model_builder.register_model('marker_twohot_value',TwoHotModel)
+    model_builder.register_model('marker_twohot_value_10',TwoHotModel10)
     if variant=='twohot_mixed_reset':
         import isaacgymenvs.tasks
         from .mixed_reset import SimToolRealMixedReset
@@ -27,7 +28,7 @@ def setup(variant):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--variant',choices=['simbav2','twohot','twohot_mixed_reset'],required=True)
+    parser.add_argument('--variant',choices=['simbav2','twohot','twohot_10','twohot_mixed_reset'],required=True)
     args,hydra_args=parser.parse_known_args()
     # Required by the original Preview 4 runtime.
     import isaacgym
@@ -42,6 +43,9 @@ def main():
     if args.variant=='simbav2':
         common+=['train.params.network.name=marker_simbav2',
                  'train.params.config.central_value_config.network.name=marker_simbav2']
+    elif args.variant=='twohot_10':
+        common+=['train.params.config.central_value_config.network.name=marker_twohot',
+                 '+train.params.config.central_value_config.model.name=marker_twohot_value_10']
     else:
         common+=['train.params.config.central_value_config.network.name=marker_twohot',
                  '+train.params.config.central_value_config.model.name=marker_twohot_value']
@@ -57,7 +61,7 @@ def main():
         meta=dict(variant=args.variant,
             epochs=cfg.train.params.config.max_epochs,num_envs=cfg.task.env.numEnvs,
             native_task='marker_ablations.mixed_reset.SimToolRealMixedReset' if args.variant=='twohot_mixed_reset' else 'isaacgymenvs.tasks.simtoolreal.env.SimToolReal',
-            critic='scalar native loss' if args.variant=='simbav2' else 'symlog two-hot cross-entropy, 255 bins [-20,20]',
+            critic='scalar native loss' if args.variant=='simbav2' else ('symlog two-hot cross-entropy, 255 bins [-10,10]' if args.variant=='twohot_10' else 'symlog two-hot cross-entropy, 255 bins [-20,20]'),
             official_simbav2_commit='86899c277cdc697b2b02d827243de1ea93f20a1d')
         if args.variant=='twohot_mixed_reset':
             meta['mixed_reset']=dict(prob=0.4,capacity=8192,min_buffer_size=256,min_stable_steps=15)

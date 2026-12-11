@@ -14,8 +14,8 @@ set -euo pipefail
 repo=/home/ps2338/simtoolreal-marker-ablations
 runtime=/home/ps2338/.conda/envs/dexanytwist
 python_bin=/home/ps2338/simtoolreal-gym-marker/.venv/bin/python
-variant="${1:?simbav2, twohot, or twohot_mixed_reset}"
-[[ "$variant" == simbav2 || "$variant" == twohot || "$variant" == twohot_mixed_reset ]] || exit 2
+variant="${1:?simbav2, twohot, twohot_10, or twohot_mixed_reset}"
+[[ "$variant" == simbav2 || "$variant" == twohot || "$variant" == twohot_10 || "$variant" == twohot_mixed_reset ]] || exit 2
 out="/home/ps2338/simtoolreal/outputs/isaacgym_marker_ablations_20261211/${variant}-${SLURM_JOB_ID}"
 mkdir -p "$out/tmp" "$out/torch_extensions"
 cd "$repo"

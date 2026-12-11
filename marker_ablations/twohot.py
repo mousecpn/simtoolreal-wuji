@@ -61,3 +61,8 @@ class TwoHotModel(models.ModelCentralValue):
             # GAE and time-limit bootstrapping always receive values in the
             # same (reward_scale=.01) scalar-return units as the native agent.
             return dict(values=self.codec.decode(logits),logits=logits,rnn_states=states)
+class TwoHotModel10(TwoHotModel):
+    class Network(TwoHotModel.Network):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs)
+            self.codec=TwoHot(bins=255,low=-10.,high=10.)
