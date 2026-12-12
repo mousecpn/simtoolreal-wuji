@@ -1,4 +1,11 @@
-"""Off-policy FastTD3 (Seo et al., 2025) for Isaac Gym SimToolRealMarker (PyTorch 1.12 compatible)."""
+"""Off-policy FastTD3 v2 for Isaac Gym SimToolRealMarker (PyTorch 1.12 compatible).
+
+Fixes over v1:
+1. Symmetric symlog two-hot distributional critic [-10, 10] with zero-init head (E[Q0] = 0.0).
+2. Faster target tracking (tau = 0.05) + critic-only warmup (actor_warmup_epochs = 30).
+3. Anti-tanh saturation: small actor head init [-1e-3, 1e-3] + pre-tanh L2 penalty.
+4. Vectorized GPU n-step returns (n_step = 3) respecting VecTask auto-reset boundaries.
+"""
 from collections import deque
 from pathlib import Path
 import time
@@ -6,6 +13,31 @@ import time
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+
+def symlog(x: torch.Tensor) -> torch.Tensor:
+    return x.sign() * torch.log1p(x.abs())
+
+
+def symexp(x: torch.Tensor) -> torch.Tensor:
+    return x.sign() * torch.expm1(x.abs())
+
+
+@torch.no_grad()
+def twohot_symlog_encode(targets: torch.Tensor, support: torch.Tensor):
+    """Encode scalar targets into two-hot categorical probabilities in symlog space."""
+    z_raw = symlog(targets.detach().float().reshape(-1))
+    sat_fraction = ((z_raw < support[0]) | (z_raw > support[-1])).float().mean()
+    z = z_raw.clamp(support[0], support[-1])
+    num_atoms = support.numel()
+    pos = (z - support[0]) / (support[-1] - support[0]) * (num_atoms - 1)
+    lower = pos.floor().long().clamp(0, num_atoms - 1)
+    upper = (lower + 1).clamp(max=num_atoms - 1)
+    w = (pos - lower.float()).clamp(0.0, 1.0)
+    probs = torch.zeros((z.numel(), num_atoms), device=z.device, dtype=torch.float32)
+    probs.scatter_add_(1, lower[:, None], (1.0 - w)[:, None])
+    probs.scatter_add_(1, upper[:, None], w[:, None])
+    return probs, sat_fraction
 
 
 class EmpiricalNormalizer(nn.Module):
@@ -45,8 +77,128 @@ class EmpiricalNormalizer(nn.Module):
         return torch.clamp(normed, -self.clip, self.clip)
 
 
+class NStepAccumulator:
+    """Pure-GPU n-step transition accumulator skipping VecTask auto-reset teleport frames."""
+
+    def __init__(
+        self,
+        n_step: int,
+        num_envs: int,
+        obs_dim: int,
+        state_dim: int,
+        act_dim: int,
+        gamma: float,
+        device,
+    ):
+        self.n_step = int(n_step)
+        assert self.n_step >= 1
+        self.num_envs = int(num_envs)
+        self.gamma = float(gamma)
+        self.device = device
+
+        self.obs_buf = torch.zeros((self.num_envs, self.n_step, obs_dim), dtype=torch.float32, device=device)
+        self.state_buf = torch.zeros((self.num_envs, self.n_step, state_dim), dtype=torch.float32, device=device)
+        self.act_buf = torch.zeros((self.num_envs, self.n_step, act_dim), dtype=torch.float32, device=device)
+        self.rew_buf = torch.zeros((self.num_envs, self.n_step), dtype=torch.float32, device=device)
+        self.q_len = torch.zeros((self.num_envs,), dtype=torch.long, device=device)
+
+    @torch.no_grad()
+    def step(
+        self,
+        obs: torch.Tensor,
+        states: torch.Tensor,
+        actions: torch.Tensor,
+        rewards: torch.Tensor,
+        next_obs: torch.Tensor,
+        next_states: torch.Tensor,
+        done_bool: torch.Tensor,
+        terminated: torch.Tensor,
+        prev_done: torch.Tensor,
+    ):
+        if bool(prev_done.any()):
+            self.q_len[prev_done] = 0
+
+        valid_mask = ~prev_done
+        valid_ids = valid_mask.nonzero(as_tuple=False).squeeze(-1)
+        if valid_ids.numel() == 0:
+            return None
+
+        idx = self.q_len[valid_ids]
+        self.obs_buf[valid_ids, idx] = obs[valid_ids].float()
+        self.state_buf[valid_ids, idx] = states[valid_ids].float()
+        self.act_buf[valid_ids, idx] = actions[valid_ids].float()
+        self.rew_buf[valid_ids, idx] = rewards[valid_ids].float()
+        self.q_len[valid_ids] = idx + 1
+
+        em_obs, em_next_obs = [], []
+        em_states, em_next_states = [], []
+        em_actions, em_rewards, em_term, em_disc = [], [], [], []
+
+        # Flush terminated/truncated episodes without crossing episode boundaries.
+        done_valid = valid_mask & done_bool
+        if bool(done_valid.any()):
+            for length in range(1, self.n_step + 1):
+                ids_l = (done_valid & (self.q_len == length)).nonzero(as_tuple=False).squeeze(-1)
+                if ids_l.numel() == 0:
+                    continue
+                n_obs_l = next_obs[ids_l].float()
+                n_st_l = next_states[ids_l].float()
+                term_l = terminated[ids_l].float()
+                for j in range(length):
+                    steps_rem = length - j
+                    ret = torch.zeros((ids_l.numel(),), dtype=torch.float32, device=self.device)
+                    for k in range(j, length):
+                        ret = ret + (self.gamma ** (k - j)) * self.rew_buf[ids_l, k]
+                    disc = torch.full((ids_l.numel(),), self.gamma ** steps_rem, dtype=torch.float32, device=self.device)
+                    em_obs.append(self.obs_buf[ids_l, j])
+                    em_next_obs.append(n_obs_l)
+                    em_states.append(self.state_buf[ids_l, j])
+                    em_next_states.append(n_st_l)
+                    em_actions.append(self.act_buf[ids_l, j])
+                    em_rewards.append(ret)
+                    em_term.append(term_l)
+                    em_disc.append(disc)
+            self.q_len[done_valid] = 0
+
+        # Emit full n-step transitions for continuing environments.
+        full_ids = (valid_mask & (~done_bool) & (self.q_len == self.n_step)).nonzero(as_tuple=False).squeeze(-1)
+        if full_ids.numel() > 0:
+            ret = torch.zeros((full_ids.numel(),), dtype=torch.float32, device=self.device)
+            for k in range(self.n_step):
+                ret = ret + (self.gamma ** k) * self.rew_buf[full_ids, k]
+            disc = torch.full((full_ids.numel(),), self.gamma ** self.n_step, dtype=torch.float32, device=self.device)
+            em_obs.append(self.obs_buf[full_ids, 0])
+            em_next_obs.append(next_obs[full_ids].float())
+            em_states.append(self.state_buf[full_ids, 0])
+            em_next_states.append(next_states[full_ids].float())
+            em_actions.append(self.act_buf[full_ids, 0])
+            em_rewards.append(ret)
+            em_term.append(terminated[full_ids].float())
+            em_disc.append(disc)
+
+            if self.n_step > 1:
+                self.obs_buf[full_ids, : self.n_step - 1] = self.obs_buf[full_ids, 1:].clone()
+                self.state_buf[full_ids, : self.n_step - 1] = self.state_buf[full_ids, 1:].clone()
+                self.act_buf[full_ids, : self.n_step - 1] = self.act_buf[full_ids, 1:].clone()
+                self.rew_buf[full_ids, : self.n_step - 1] = self.rew_buf[full_ids, 1:].clone()
+            self.q_len[full_ids] = self.n_step - 1
+
+        if not em_obs:
+            return None
+        return (
+            torch.cat(em_obs, dim=0),
+            torch.cat(em_next_obs, dim=0),
+            torch.cat(em_states, dim=0),
+            torch.cat(em_next_states, dim=0),
+            torch.cat(em_actions, dim=0),
+            torch.cat(em_rewards, dim=0),
+            torch.cat(em_term, dim=0),
+            torch.cat(em_disc, dim=0),
+        )
+
+
 class FastTD3ReplayBuffer:
-    """Pure-GPU circular replay buffer storing asymmetric actor/critic transitions."""
+    """Pure-GPU circular replay buffer storing asymmetric actor/critic n-step transitions."""
 
     def __init__(self, capacity: int, obs_dim: int, state_dim: int, act_dim: int, device):
         self.capacity = int(capacity)
@@ -58,6 +210,7 @@ class FastTD3ReplayBuffer:
         self.actions = torch.zeros((self.capacity, act_dim), dtype=torch.float32, device=device)
         self.rewards = torch.zeros((self.capacity,), dtype=torch.float32, device=device)
         self.terminated = torch.zeros((self.capacity,), dtype=torch.float32, device=device)
+        self.discounts = torch.zeros((self.capacity,), dtype=torch.float32, device=device)
 
         self.size = 0
         self.write_idx = 0
@@ -72,6 +225,7 @@ class FastTD3ReplayBuffer:
         actions: torch.Tensor,
         rewards: torch.Tensor,
         terminated: torch.Tensor,
+        discounts: torch.Tensor,
     ) -> None:
         n = int(obs.shape[0])
         if n == 0:
@@ -83,6 +237,7 @@ class FastTD3ReplayBuffer:
         actions = actions.detach().to(device=self.device, dtype=torch.float32)
         rewards = rewards.detach().to(device=self.device, dtype=torch.float32).reshape(-1)
         terminated = terminated.detach().to(device=self.device, dtype=torch.float32).reshape(-1)
+        discounts = discounts.detach().to(device=self.device, dtype=torch.float32).reshape(-1)
 
         if n >= self.capacity:
             sl = slice(-self.capacity, None)
@@ -93,6 +248,7 @@ class FastTD3ReplayBuffer:
             self.actions[:] = actions[sl]
             self.rewards[:] = rewards[sl]
             self.terminated[:] = terminated[sl]
+            self.discounts[:] = discounts[sl]
             self.size = self.capacity
             self.write_idx = 0
         else:
@@ -105,6 +261,7 @@ class FastTD3ReplayBuffer:
             self.actions[self.write_idx : end] = actions[:first]
             self.rewards[self.write_idx : end] = rewards[:first]
             self.terminated[self.write_idx : end] = terminated[:first]
+            self.discounts[self.write_idx : end] = discounts[:first]
 
             rem = n - first
             if rem > 0:
@@ -115,6 +272,7 @@ class FastTD3ReplayBuffer:
                 self.actions[:rem] = actions[first:]
                 self.rewards[:rem] = rewards[first:]
                 self.terminated[:rem] = terminated[first:]
+                self.discounts[:rem] = discounts[first:]
 
             self.size = min(self.size + n, self.capacity)
             self.write_idx = (self.write_idx + n) % self.capacity
@@ -131,11 +289,12 @@ class FastTD3ReplayBuffer:
             "actions": self.actions[idx],
             "rewards": self.rewards[idx],
             "terminated": self.terminated[idx],
+            "discounts": self.discounts[idx],
         }
 
 
 class FastTD3Actor(nn.Module):
-    """MLP deterministic policy with LayerNorm + SiLU and Tanh action head."""
+    """MLP deterministic policy with LayerNorm + SiLU, small-init head, and Tanh action bounds."""
 
     def __init__(self, obs_dim: int, act_dim: int, hidden_dims=(512, 256, 128)):
         super().__init__()
@@ -144,15 +303,21 @@ class FastTD3Actor(nn.Module):
         for h in hidden_dims:
             layers.extend([nn.Linear(in_dim, h), nn.LayerNorm(h), nn.SiLU()])
             in_dim = h
-        layers.extend([nn.Linear(in_dim, act_dim), nn.Tanh()])
-        self.net = nn.Sequential(*layers)
+        self.trunk = nn.Sequential(*layers)
+        self.head = nn.Linear(in_dim, act_dim)
+        nn.init.uniform_(self.head.weight, -1e-3, 1e-3)
+        nn.init.zeros_(self.head.bias)
+
+    def forward_with_pre_tanh(self, obs: torch.Tensor):
+        pre_tanh = self.head(self.trunk(obs))
+        return torch.tanh(pre_tanh), pre_tanh
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.net(obs)
+        return torch.tanh(self.head(self.trunk(obs)))
 
 
 class DistributionalQNet(nn.Module):
-    """Single C51 distributional Q-network over (privileged_state, action)."""
+    """Single symlog two-hot distributional Q-network over (privileged_state, action)."""
 
     def __init__(self, state_dim: int, act_dim: int, num_atoms: int = 101, hidden_dims=(1024, 512, 256)):
         super().__init__()
@@ -161,17 +326,19 @@ class DistributionalQNet(nn.Module):
         for h in hidden_dims:
             layers.extend([nn.Linear(in_dim, h), nn.LayerNorm(h), nn.SiLU()])
             in_dim = h
-        layers.append(nn.Linear(in_dim, num_atoms))
-        self.net = nn.Sequential(*layers)
+        self.trunk = nn.Sequential(*layers)
+        self.head = nn.Linear(in_dim, num_atoms)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
 
     def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return self.net(torch.cat([states, actions], dim=-1))
+        return self.head(self.trunk(torch.cat([states, actions], dim=-1)))
 
 
 class FastTD3Critic(nn.Module):
-    """Twin C51 distributional Q-networks for asymmetric TD3."""
+    """Twin symmetric symlog distributional Q-networks for asymmetric TD3."""
 
-    def __init__(self, state_dim: int, act_dim: int, num_atoms: int = 101, v_min: float = -10.0, v_max: float = 150.0):
+    def __init__(self, state_dim: int, act_dim: int, num_atoms: int = 101, v_min: float = -10.0, v_max: float = 10.0):
         super().__init__()
         self.num_atoms = int(num_atoms)
         self.v_min = float(v_min)
@@ -185,38 +352,9 @@ class FastTD3Critic(nn.Module):
 
     def q_values(self, states: torch.Tensor, actions: torch.Tensor):
         logits1, logits2 = self.forward(states, actions)
-        q1 = (F.softmax(logits1.float(), dim=-1) * self.support).sum(dim=-1, keepdim=True)
-        q2 = (F.softmax(logits2.float(), dim=-1) * self.support).sum(dim=-1, keepdim=True)
-        return q1, q2
-
-
-@torch.no_grad()
-def project_c51_distribution(
-    next_probs: torch.Tensor,
-    rewards: torch.Tensor,
-    terminated: torch.Tensor,
-    gamma: float,
-    support: torch.Tensor,
-    v_min: float,
-    v_max: float,
-):
-    """Project Bellman-backed C51 target distribution onto fixed atom support."""
-    num_atoms = support.numel()
-    delta_z = (v_max - v_min) / (num_atoms - 1)
-    raw_tz = rewards[:, None] + (1.0 - terminated[:, None]) * gamma * support[None, :]
-    sat_fraction = ((raw_tz < v_min) | (raw_tz > v_max)).float().mean()
-    tz = raw_tz.clamp(v_min, v_max)
-    b = (tz - v_min) / delta_z
-    l = b.floor().long().clamp(0, num_atoms - 1)
-    u = b.ceil().long().clamp(0, num_atoms - 1)
-
-    d_m_l = (u.float() + (l == u).float() - b) * next_probs
-    d_m_u = (b - l.float()) * next_probs
-
-    target_probs = torch.zeros_like(next_probs)
-    target_probs.scatter_add_(1, l, d_m_l)
-    target_probs.scatter_add_(1, u, d_m_u)
-    return target_probs, sat_fraction
+        z1 = (F.softmax(logits1.float(), dim=-1) * self.support).sum(dim=-1, keepdim=True)
+        z2 = (F.softmax(logits2.float(), dim=-1) * self.support).sum(dim=-1, keepdim=True)
+        return symexp(z1), symexp(z2)
 
 
 @torch.no_grad()
@@ -226,7 +364,7 @@ def _soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
 
 
 def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
-    """Train FastTD3 on unmodified SimToolRealMarker with matching TensorBoard & checkpoint layout."""
+    """Train FastTD3 v2 on unmodified SimToolRealMarker with matching TensorBoard & checkpoint layout."""
     from omegaconf import OmegaConf
     from tensorboardX import SummaryWriter
     import isaacgymenvs
@@ -240,7 +378,10 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
     buffer_size = int(ft_cfg.get("buffer_size", 1048576))
     learning_starts = int(ft_cfg.get("learning_starts", 32768))
     gamma = float(ft_cfg.get("gamma", 0.99))
-    tau = float(ft_cfg.get("tau", 0.01))
+    tau = float(ft_cfg.get("tau", 0.05))
+    actor_warmup_epochs = int(ft_cfg.get("actor_warmup_epochs", 30))
+    pre_tanh_reg = float(ft_cfg.get("pre_tanh_reg", 1e-3))
+    n_step = int(ft_cfg.get("n_step", 3))
     actor_lr = float(ft_cfg.get("actor_lr", 3e-4))
     critic_lr = float(ft_cfg.get("critic_lr", 3e-4))
     weight_decay = float(ft_cfg.get("weight_decay", 1e-3))
@@ -252,7 +393,7 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
     reward_scale = float(ft_cfg.get("reward_scale", 0.01))
     num_atoms = int(ft_cfg.get("num_atoms", 101))
     v_min = float(ft_cfg.get("v_min", -10.0))
-    v_max = float(ft_cfg.get("v_max", 150.0))
+    v_max = float(ft_cfg.get("v_max", 10.0))
 
     max_epochs = int(cfg.train.params.config.max_epochs)
     save_frequency = int(cfg.train.params.config.save_frequency)
@@ -302,6 +443,7 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
         scaler = torch.cuda.amp.GradScaler()
 
         replay = FastTD3ReplayBuffer(buffer_size, obs_dim, state_dim, act_dim, device=device)
+        nstep_acc = NStepAccumulator(n_step, num_envs, obs_dim, state_dim, act_dim, gamma, device=device)
 
         # Mixed-noise exploration schedule: 90% log-uniform [std_min, std_max], 10% std_min
         num_explore = max(1, int(0.9 * num_envs))
@@ -328,6 +470,8 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
         last_actor_loss = 0.0
         last_q_mean = 0.0
         last_sat = 0.0
+        last_act_sat = 0.0
+        last_pre_tanh_abs = 0.0
 
         for epoch in range(1, max_epochs + 1):
             epoch_start = time.time()
@@ -348,20 +492,24 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
                 trunc_bool = extras["time_outs"].bool()
                 terminated = (done_bool & (~trunc_bool)).float()
 
-                # Exclude 1-step VecTask auto-reset teleport frames.
                 valid_ids = (~prev_done).nonzero(as_tuple=False).squeeze(-1)
                 if valid_ids.numel() > 0:
                     obs_rms.update(obs[valid_ids])
                     state_rms.update(states[valid_ids])
-                    replay.add(
-                        obs=obs[valid_ids],
-                        next_obs=next_obs[valid_ids],
-                        states=states[valid_ids],
-                        next_states=next_states[valid_ids],
-                        actions=actions[valid_ids],
-                        rewards=raw_rew[valid_ids] * reward_scale,
-                        terminated=terminated[valid_ids],
-                    )
+
+                emitted = nstep_acc.step(
+                    obs=obs,
+                    states=states,
+                    actions=actions,
+                    rewards=raw_rew * reward_scale,
+                    next_obs=next_obs,
+                    next_states=next_states,
+                    done_bool=done_bool,
+                    terminated=terminated,
+                    prev_done=prev_done,
+                )
+                if emitted is not None:
+                    replay.add(*emitted)
 
                 cur_ep_ret += raw_rew
                 done_ids = done_bool.nonzero(as_tuple=False).squeeze(-1)
@@ -393,22 +541,10 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
                                 noise_clip,
                             )
                             next_actions = torch.clamp(next_actions + noise, -1.0, 1.0)
-                            tq1_logits, tq2_logits = target_critic(norm_next_states, next_actions)
-                        tq1_probs = F.softmax(tq1_logits.float(), dim=-1)
-                        tq2_probs = F.softmax(tq2_logits.float(), dim=-1)
-                        tq1_val = (tq1_probs * critic.support).sum(dim=-1, keepdim=True)
-                        tq2_val = (tq2_probs * critic.support).sum(dim=-1, keepdim=True)
-                        use_q1 = tq1_val < tq2_val
-                        next_probs = torch.where(use_q1, tq1_probs, tq2_probs)
-                        target_probs, sat = project_c51_distribution(
-                            next_probs=next_probs,
-                            rewards=batch["rewards"],
-                            terminated=batch["terminated"],
-                            gamma=gamma,
-                            support=critic.support,
-                            v_min=v_min,
-                            v_max=v_max,
-                        )
+                            tq1_next, tq2_next = target_critic.q_values(norm_next_states, next_actions)
+                        q_next = torch.minimum(tq1_next.float(), tq2_next.float())
+                        y = batch["rewards"][:, None] + (1.0 - batch["terminated"][:, None]) * batch["discounts"][:, None] * q_next
+                        target_probs, sat = twohot_symlog_encode(y, critic.support)
                         last_sat = float(sat.item())
 
                     critic_opt.zero_grad(set_to_none=True)
@@ -424,24 +560,35 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
                     last_qf_loss = float(qf_loss.detach().item())
 
                     if upd % policy_frequency == 0:
-                        for p in critic.parameters():
-                            p.requires_grad_(False)
-                        actor_opt.zero_grad(set_to_none=True)
-                        with torch.cuda.amp.autocast(enabled=True, dtype=torch.float16):
-                            pi_actions = actor(norm_obs)
-                            q1_pi, q2_pi = critic.q_values(norm_states, pi_actions)
-                            q_pi = 0.5 * (q1_pi + q2_pi)
-                            actor_loss = -q_pi.mean()
-                        scaler.scale(actor_loss).backward()
-                        scaler.unscale_(actor_opt)
-                        nn.utils.clip_grad_norm_(actor.parameters(), grad_norm)
-                        scaler.step(actor_opt)
-                        for p in critic.parameters():
-                            p.requires_grad_(True)
-                        last_actor_loss = float(actor_loss.detach().item())
-                        last_q_mean = float(q_pi.detach().mean().item())
+                        if epoch > actor_warmup_epochs:
+                            for p in critic.parameters():
+                                p.requires_grad_(False)
+                            actor_opt.zero_grad(set_to_none=True)
+                            with torch.cuda.amp.autocast(enabled=True, dtype=torch.float16):
+                                pi_actions, pre_tanh = actor.forward_with_pre_tanh(norm_obs)
+                                q1_pi, q2_pi = critic.q_values(norm_states, pi_actions)
+                                q_pi = 0.5 * (q1_pi.float() + q2_pi.float())
+                                actor_loss = -q_pi.mean() + pre_tanh_reg * pre_tanh.float().square().mean()
+                            scaler.scale(actor_loss).backward()
+                            scaler.unscale_(actor_opt)
+                            nn.utils.clip_grad_norm_(actor.parameters(), grad_norm)
+                            scaler.step(actor_opt)
+                            for p in critic.parameters():
+                                p.requires_grad_(True)
+                            last_actor_loss = float(actor_loss.detach().item())
+                            last_q_mean = float(q_pi.detach().mean().item())
+                            last_act_sat = float((pi_actions.detach().abs() > 0.95).float().mean().item())
+                            last_pre_tanh_abs = float(pre_tanh.detach().abs().mean().item())
+                            _soft_update(target_actor, actor, tau)
+                        elif upd == num_updates - policy_frequency or upd == num_updates - 1:
+                            with torch.no_grad():
+                                pi_actions, pre_tanh = actor.forward_with_pre_tanh(norm_obs)
+                                q1_pi, q2_pi = critic.q_values(norm_states, pi_actions)
+                                q_pi = 0.5 * (q1_pi.float() + q2_pi.float())
+                                last_q_mean = float(q_pi.mean().item())
+                                last_act_sat = float((pi_actions.abs() > 0.95).float().mean().item())
+                                last_pre_tanh_abs = float(pre_tanh.abs().mean().item())
 
-                        _soft_update(target_actor, actor, tau)
                         _soft_update(target_critic, critic, tau)
 
                     scaler.update()
@@ -460,14 +607,17 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
             writer.add_scalar("losses/actor_loss", last_actor_loss, total_frames)
             writer.add_scalar("fasttd3/q_mean", last_q_mean, total_frames)
             writer.add_scalar("fasttd3/target_saturation_fraction", last_sat, total_frames)
+            writer.add_scalar("fasttd3/action_sat_frac", last_act_sat, total_frames)
+            writer.add_scalar("fasttd3/pre_tanh_abs_mean", last_pre_tanh_abs, total_frames)
             writer.add_scalar("fasttd3/buffer_size", float(replay.size), total_frames)
             writer.add_scalar("fasttd3/fps", fps, total_frames)
 
             if max_epochs <= 10 or epoch % 50 == 0 or epoch == max_epochs:
                 print(
-                    f"[FastTD3] ep={epoch}/{max_epochs} frames={total_frames} ret={mean_ret:.2f} "
+                    f"[FastTD3-v2] ep={epoch}/{max_epochs} frames={total_frames} ret={mean_ret:.2f} "
                     f"succ={mean_succ:.4f} tol={tol:.4f} qf={last_qf_loss:.4f} act={last_actor_loss:.4f} "
-                    f"buf={replay.size} fps={fps:.0f} elapsed={time.time()-start_time:.1f}s",
+                    f"q_mean={last_q_mean:.3f} sat={last_act_sat:.3f} buf={replay.size} fps={fps:.0f} "
+                    f"elapsed={time.time()-start_time:.1f}s",
                     flush=True,
                 )
 

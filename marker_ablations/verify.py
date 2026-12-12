@@ -8,6 +8,7 @@ from pathlib import Path
 VARIANTS = [
     "simbav2",
     "twohot",
+    "twohot_10",
     "twohot_mixed_reset",
     "mlp_envs8192",
     "mlp_relaxed_ppo",
@@ -32,7 +33,7 @@ def main():
     from omegaconf import OmegaConf
     from rl_games.algos_torch import model_builder
     from .simbav2 import SimbaBuilder, HyperDense
-    from .twohot import TwoHotBuilder, TwoHotModel
+    from .twohot import TwoHotBuilder, TwoHotModel, TwoHotModel10
     from .fasttd3 import FastTD3Actor, FastTD3Critic
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
@@ -41,6 +42,7 @@ def main():
     model_builder.register_network("marker_simbav2", SimbaBuilder)
     model_builder.register_network("marker_twohot", TwoHotBuilder)
     model_builder.register_model("marker_twohot_value", TwoHotModel)
+    model_builder.register_model("marker_twohot_value_10", TwoHotModel10)
 
     actual = OmegaConf.to_container(OmegaConf.load(run / ".hydra/config.yaml"), resolve=True)
     with initialize_config_dir(config_dir=str(root / "isaacgymenvs/cfg"), version_base="1.1"):
@@ -71,10 +73,11 @@ def main():
         assert ac["config"]["central_value_config"]["network"]["name"] == "marker_simbav2"
         ac["network"]["name"] = bc["network"]["name"]
         ac["config"]["central_value_config"]["network"]["name"] = bc["config"]["central_value_config"]["network"]["name"]
-    elif args.variant in ("twohot", "twohot_mixed_reset"):
+    elif args.variant in ("twohot", "twohot_10", "twohot_mixed_reset"):
         assert ac["network"] == bc["network"], "Two-hot changed the actor network"
         assert ac["config"]["central_value_config"]["network"]["name"] == "marker_twohot"
-        assert ac["config"]["central_value_config"].pop("model") == dict(name="marker_twohot_value")
+        expected_model = "marker_twohot_value_10" if args.variant == "twohot_10" else "marker_twohot_value"
+        assert ac["config"]["central_value_config"].pop("model") == dict(name=expected_model)
         ac["config"]["central_value_config"]["network"]["name"] = bc["config"]["central_value_config"]["network"]["name"]
     elif args.variant == "mlp_envs8192":
         num_blocks = actual["task"]["env"]["numEnvs"] // actual["train"]["params"]["config"]["expl_coef_block_size"]
@@ -128,7 +131,7 @@ def main():
     if args.variant == "mlp_fasttd3":
         assert c["epoch"] >= 2 and c["actor_optimizer"]["state"] and c["critic_optimizer"]["state"]
         actor = FastTD3Actor(140, 29)
-        critic = FastTD3Critic(162, 29, num_atoms=101, v_min=-10.0, v_max=150.0)
+        critic = FastTD3Critic(162, 29, num_atoms=101, v_min=-10.0, v_max=10.0)
         actor.load_state_dict(c["actor"], strict=True)
         critic.load_state_dict(c["critic"], strict=True)
         for model in [actor, critic]:
@@ -151,7 +154,10 @@ def main():
             "scalars/success_tolerance/frame",
             "losses/qf_loss",
             "losses/actor_loss",
+            "fasttd3/q_mean",
             "fasttd3/target_saturation_fraction",
+            "fasttd3/action_sat_frac",
+            "fasttd3/pre_tanh_abs_mean",
         ]
         scalars_map = {}
         for tag in required_tags:
@@ -159,6 +165,7 @@ def main():
             assert vals and all(torch.isfinite(torch.tensor(x.value)) for x in vals), f"Invalid tag {tag}"
             scalars_map[tag] = [x.value for x in vals]
         assert any(v > 0.0 for v in scalars_map["losses/qf_loss"]), "FastTD3 critic did not update"
+        assert scalars_map["fasttd3/action_sat_frac"][-1] < 0.5, "FastTD3 actor saturated"
 
         report = dict(
             status="passed",
@@ -169,6 +176,9 @@ def main():
             critic_parameters=sum(p_.numel() for p_ in critic.parameters()),
             qf_losses=scalars_map["losses/qf_loss"],
             actor_losses=scalars_map["losses/actor_loss"],
+            q_means=scalars_map["fasttd3/q_mean"],
+            action_sat_fracs=scalars_map["fasttd3/action_sat_frac"],
+            pre_tanh_abs_means=scalars_map["fasttd3/pre_tanh_abs_mean"],
             native_task_source_sha256=hashlib.sha256((root / "isaacgymenvs/tasks/simtoolreal/env.py").read_bytes()).hexdigest(),
         )
         (run / "ablation_validation.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -214,8 +224,11 @@ def main():
                     maximum_norm_error = max(maximum_norm_error, float((layer.weight.norm(dim=1) - 1).abs().max()))
         assert maximum_norm_error < 2e-6, "Post-update normalization was not enforced"
         assert not hasattr(critic, "codec"), "Simba architecture ablation also changed critic objective"
-    elif args.variant in ("twohot", "twohot_mixed_reset"):
+    elif args.variant in ("twohot", "twohot_10", "twohot_mixed_reset"):
         assert critic_out["logits"].shape == (num_blocks, 255)
+        expected_low = -10.0 if args.variant == "twohot_10" else -20.0
+        expected_high = 10.0 if args.variant == "twohot_10" else 20.0
+        assert float(critic.codec.support[0]) == expected_low and float(critic.codec.support[-1]) == expected_high
         torch.testing.assert_close(critic_out["values"], critic.codec.decode(critic_out["logits"]))
         assert not any(isinstance(m, HyperDense) for m in actor.modules())
     else:
@@ -236,10 +249,12 @@ def main():
         max_hyper_weight_norm_error=maximum_norm_error,
         native_task_source_sha256=hashlib.sha256((root / "isaacgymenvs/tasks/simtoolreal/env.py").read_bytes()).hexdigest(),
     )
-    if args.variant in ("twohot", "twohot_mixed_reset"):
+    if args.variant in ("twohot", "twohot_10", "twohot_mixed_reset"):
         sats = e.Scalars("twohot/target_saturation_fraction")
         assert sats and max(x.value for x in sats) == 0.0
         report["max_target_saturation_fraction"] = max(x.value for x in sats)
+        report["support_low"] = float(critic.codec.support[0])
+        report["support_high"] = float(critic.codec.support[-1])
     if args.variant == "twohot_mixed_reset":
         buf_sz = e.Scalars("mixed_reset/buffer_size/frame")
         inhand_frac = e.Scalars("mixed_reset/active_inhand_fraction/frame")

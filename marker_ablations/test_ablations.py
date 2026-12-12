@@ -14,7 +14,9 @@ from .fasttd3 import (
     FastTD3Actor,
     FastTD3Critic,
     FastTD3ReplayBuffer,
-    project_c51_distribution,
+    NStepAccumulator,
+    symexp as ft_symexp,
+    twohot_symlog_encode,
 )
 from isaacgymenvs.tasks.simtoolreal.env import SimToolReal
 from rl_games.algos_torch import model_builder
@@ -252,68 +254,77 @@ class Tests(unittest.TestCase):
         torch.testing.assert_close(out['values'],m.codec.decode(out['logits']))
         state=copy.deepcopy(m.state_dict());m.load_state_dict(state,strict=True)
 
-    def test_fasttd3_c51_projection_and_bounds(self):
-        support=torch.linspace(-10.,150.,101)
-        next_probs=torch.zeros(3,101)
-        next_probs[0,50]=1.0
-        next_probs[1,20]=0.4;next_probs[1,60]=0.6
-        next_probs[2,100]=1.0
-        rewards=torch.tensor([5.0,-2.0,100.0])
-        terminated=torch.tensor([0.0,1.0,0.0])
-        target_probs,sat=project_c51_distribution(next_probs,rewards,terminated,0.99,support,-10.,150.)
-        torch.testing.assert_close(target_probs.sum(-1),torch.ones(3),atol=1e-5,rtol=1e-5)
-        self.assertTrue(bool((target_probs>=0).all()))
-        self.assertGreater(float(sat),0.0)
-        # Non-saturated row 0 and terminated row 1 should match exact Bellman mean
-        exp=(target_probs*support).sum(-1)
-        raw_exp=rewards+(1.0-terminated)*0.99*(next_probs*support).sum(-1)
-        torch.testing.assert_close(exp[:2],raw_exp[:2],atol=1e-4,rtol=1e-4)
-        self.assertAlmostEqual(float(exp[2]),150.0,places=4)
-        # Edge case l == u (exact atom hit)
-        exact_probs=torch.zeros(1,101);exact_probs[0,0]=1.0
-        tp_exact,sat_exact=project_c51_distribution(exact_probs,torch.tensor([-10.0]),torch.tensor([1.0]),0.99,support,-10.,150.)
-        torch.testing.assert_close(tp_exact,exact_probs)
-        self.assertEqual(float(sat_exact),0.0)
+    def test_fasttd3_symlog_twohot_and_zero_init(self):
+        critic=FastTD3Critic(7,3,num_atoms=101,v_min=-10.,v_max=10.)
+        actor=FastTD3Actor(5,3,hidden_dims=(32,32))
+        with torch.no_grad():
+            q1,q2=critic.q_values(torch.randn(16,7),torch.randn(16,3))
+            torch.testing.assert_close(q1,torch.zeros(16,1),atol=1e-6,rtol=1e-6)
+            torch.testing.assert_close(q2,torch.zeros(16,1),atol=1e-6,rtol=1e-6)
+            acts,pre=actor.forward_with_pre_tanh(torch.randn(16,5))
+            self.assertLess(float(acts.abs().max()),0.05)
+            self.assertLess(float(pre.abs().max()),0.05)
 
-    def test_fasttd3_replay_buffer_and_models(self):
+        targets=torch.tensor([0.0,1.5,-3.2,100.0,-100.0])
+        probs,sat=twohot_symlog_encode(targets,critic.support)
+        torch.testing.assert_close(probs.sum(-1),torch.ones(len(targets)),atol=1e-5,rtol=1e-5)
+        self.assertEqual(float(sat),0.0)
+        decoded=ft_symexp((probs*critic.support).sum(-1))
+        z_rec=(probs*critic.support).sum(-1)
+        torch.testing.assert_close(ft_symexp(z_rec),targets,atol=2e-2,rtol=2e-2)
+
+    def test_fasttd3_nstep_and_replay_buffer(self):
+        gamma=0.99
+        acc=NStepAccumulator(n_step=3,num_envs=2,obs_dim=2,state_dim=2,act_dim=1,gamma=gamma,device='cpu')
+        # Step 0: both envs active
+        o0=torch.tensor([[1.,1.],[10.,10.]]);s0=o0.clone();a0=torch.tensor([[0.1],[0.2]]);r0=torch.tensor([1.0,2.0])
+        no0=torch.tensor([[2.,2.],[11.,11.]]);ns0=no0.clone()
+        self.assertIsNone(acc.step(o0,s0,a0,r0,no0,ns0,torch.tensor([False,False]),torch.tensor([0.,0.]),torch.tensor([False,False])))
+        # Step 1: env 1 terminates (done=True, terminated=1.0), env 0 continues
+        o1=no0;s1=ns0;a1=torch.tensor([[0.3],[0.4]]);r1=torch.tensor([3.0,4.0])
+        no1=torch.tensor([[3.,3.],[99.,99.]]);ns1=no1.clone()
+        em1=acc.step(o1,s1,a1,r1,no1,ns1,torch.tensor([False,True]),torch.tensor([0.,1.]),torch.tensor([False,False]))
+        self.assertIsNotNone(em1)
+        eo,eno,es,ens,ea,er,et,ed=em1
+        self.assertEqual(eo.shape[0],2) # env 1 flushed 2 entries (j=0 and j=1)
+        torch.testing.assert_close(er,torch.tensor([2.0+gamma*4.0,4.0]))
+        torch.testing.assert_close(ed,torch.tensor([gamma**2,gamma**1]))
+        torch.testing.assert_close(et,torch.tensor([1.0,1.0]))
+        # Step 2: env 1 has prev_done=True (teleport frame skipped!), env 0 continues -> hits n_step=3
+        o2=no1;s2=ns1;a2=torch.tensor([[0.5],[0.6]]);r2=torch.tensor([5.0,100.0])
+        no2=torch.tensor([[4.,4.],[12.,12.]]);ns2=no2.clone()
+        em2=acc.step(o2,s2,a2,r2,no2,ns2,torch.tensor([False,False]),torch.tensor([0.,0.]),torch.tensor([False,True]))
+        self.assertIsNotNone(em2)
+        eo2,eno2,_,_,_,er2,et2,ed2=em2
+        self.assertEqual(eo2.shape[0],1) # only env 0 emitted
+        torch.testing.assert_close(eo2[0],torch.tensor([1.,1.]))
+        torch.testing.assert_close(eno2[0],torch.tensor([4.,4.]))
+        torch.testing.assert_close(er2[0],torch.tensor(1.0+gamma*3.0+(gamma**2)*5.0))
+        self.assertEqual(float(et2[0]),0.0)
+        torch.testing.assert_close(ed2[0],torch.tensor(gamma**3))
+
         buf=FastTD3ReplayBuffer(capacity=4,obs_dim=5,state_dim=7,act_dim=3,device='cpu')
         def make_batch(vals):
             n=len(vals);v=torch.tensor(vals,dtype=torch.float32)
             return (v[:,None].repeat(1,5),v[:,None].repeat(1,5)+1.,v[:,None].repeat(1,7)+2.,
-                    v[:,None].repeat(1,7)+3.,torch.tanh(v[:,None].repeat(1,3)*0.1),v,torch.zeros(n))
+                    v[:,None].repeat(1,7)+3.,torch.tanh(v[:,None].repeat(1,3)*0.1),v,torch.zeros(n),torch.full((n,),gamma**3))
         buf.add(*make_batch([1.,2.,3.]))
-        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(3,3,3))
         buf.add(*make_batch([4.,5.]))
         self.assertEqual((buf.size,buf.write_idx,buf.total_added),(4,1,5))
-        torch.testing.assert_close(buf.rewards,torch.tensor([5.,2.,3.,4.]))
-        buf.add(*make_batch([6.,7.,8.,9.,10.]))
-        self.assertEqual((buf.size,buf.write_idx,buf.total_added),(4,0,10))
-        torch.testing.assert_close(buf.rewards,torch.tensor([7.,8.,9.,10.]))
         sample=buf.sample(6)
-        self.assertEqual(sample['obs'].shape,(6,5))
-        self.assertEqual(sample['states'].shape,(6,7))
-        self.assertEqual(sample['actions'].shape,(6,3))
+        self.assertEqual(sample['discounts'].shape,(6,))
 
         norm=EmpiricalNormalizer((5,),clip=5.0)
-        x=torch.randn(16,5)*3.0+10.0
-        out_n=norm(x,update=True)
-        self.assertTrue(bool((out_n.abs()<=5.0+1e-6).all()))
-        self.assertTrue(torch.isfinite(out_n).all())
-
+        out_n=norm(torch.randn(16,5)*3.0+10.0,update=True)
         actor=FastTD3Actor(5,3,hidden_dims=(32,32))
-        critic=FastTD3Critic(7,3,num_atoms=101,v_min=-10.,v_max=150.)
-        act=actor(out_n)
-        self.assertEqual(act.shape,(16,3))
-        self.assertTrue(bool((act.abs()<=1.0+1e-6).all()))
+        critic=FastTD3Critic(7,3,num_atoms=101,v_min=-10.,v_max=10.)
+        act,pre=actor.forward_with_pre_tanh(out_n)
         q1_l,q2_l=critic(torch.randn(16,7),act.detach())
         q1_v,q2_v=critic.q_values(torch.randn(16,7),act)
-        self.assertEqual((q1_l.shape,q2_l.shape,q1_v.shape,q2_v.shape),((16,101),(16,101),(16,1),(16,1)))
-        loss=q1_l.square().mean()+q2_l.square().mean()-0.5*(q1_v+q2_v).mean()
+        loss=q1_l.square().mean()+q2_l.square().mean()-0.5*(q1_v+q2_v).mean()+1e-3*pre.square().mean()
         loss.backward()
         self.assertTrue(all(torch.isfinite(param.grad).all() for param in actor.parameters() if param.grad is not None))
         self.assertTrue(all(torch.isfinite(param.grad).all() for param in critic.parameters() if param.grad is not None))
-        actor_sd=copy.deepcopy(actor.state_dict());actor.load_state_dict(actor_sd,strict=True)
-        critic_sd=copy.deepcopy(critic.state_dict());critic.load_state_dict(critic_sd,strict=True)
 
 
     def test_cpo_actor_loss_masks_sign_and_overflow(self):

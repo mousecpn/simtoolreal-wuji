@@ -7,6 +7,7 @@ import json
 VARIANTS = [
     "simbav2",
     "twohot",
+    "twohot_10",
     "twohot_mixed_reset",
     "mlp_envs8192",
     "mlp_relaxed_ppo",
@@ -20,19 +21,20 @@ VARIANTS = [
 def setup(variant: str) -> None:
     from rl_games.algos_torch import model_builder
     from .simbav2 import SimbaBuilder
-    from .twohot import TwoHotBuilder, TwoHotModel
+    from .twohot import TwoHotBuilder, TwoHotModel, TwoHotModel10
     from .agents import AblationAgent
     from rl_games import torch_runner
 
     model_builder.register_network("marker_simbav2", SimbaBuilder)
     model_builder.register_network("marker_twohot", TwoHotBuilder)
     model_builder.register_model("marker_twohot_value", TwoHotModel)
+    model_builder.register_model("marker_twohot_value_10", TwoHotModel10)
     if variant == "twohot_mixed_reset":
         import isaacgymenvs.tasks
         from .mixed_reset import SimToolRealMixedReset
 
         isaacgymenvs.tasks.isaacgym_task_map["SimToolReal"] = SimToolRealMixedReset
-    if variant in ("simbav2", "twohot", "twohot_mixed_reset", "mlp_cpo"):
+    if variant in ("simbav2", "twohot", "twohot_10", "twohot_mixed_reset", "mlp_cpo"):
         native_runner = torch_runner.Runner
         if variant == "mlp_cpo":
             from .cpo import CPOAgent
@@ -73,6 +75,11 @@ def main() -> None:
         common += [
             "train.params.network.name=marker_simbav2",
             "train.params.config.central_value_config.network.name=marker_simbav2",
+        ]
+    elif args.variant == "twohot_10":
+        common += [
+            "train.params.config.central_value_config.network.name=marker_twohot",
+            "+train.params.config.central_value_config.model.name=marker_twohot_value_10",
         ]
     elif args.variant in ("twohot", "twohot_mixed_reset"):
         common += [
@@ -136,14 +143,22 @@ def main() -> None:
                 else "isaacgymenvs.tasks.simtoolreal.env.SimToolReal"
             ),
             algo=(
-                "FastTD3 (C51 101 atoms)"
+                "FastTD3 v2 (symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
                 if args.variant == "mlp_fasttd3"
                 else ("CPO (Coupled Policy Optimization)" if args.variant == "mlp_cpo" else "SAPG (native rl_games)")
             ),
             critic=(
                 "scalar native loss"
                 if args.variant in ("simbav2", "mlp_envs8192", "mlp_relaxed_ppo", "mlp_reset_dropped", "mlp_horizon_gamma", "mlp_cpo")
-                else ("twin C51 distributional Q" if args.variant == "mlp_fasttd3" else "symlog two-hot cross-entropy, 255 bins [-20,20]")
+                else (
+                    "twin symlog two-hot distributional Q [-10,10] (101 bins)"
+                    if args.variant == "mlp_fasttd3"
+                    else (
+                        "symlog two-hot cross-entropy, 255 bins [-10,10]"
+                        if args.variant == "twohot_10"
+                        else "symlog two-hot cross-entropy, 255 bins [-20,20]"
+                    )
+                )
             ),
             official_simbav2_commit="86899c277cdc697b2b02d827243de1ea93f20a1d",
         )
