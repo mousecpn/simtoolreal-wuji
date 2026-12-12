@@ -16,7 +16,7 @@ runtime=/home/ps2338/.conda/envs/dexanytwist
 python_bin=/home/ps2338/simtoolreal-gym-marker/.venv/bin/python
 variant="${1:?variant required}"
 case "$variant" in
-  simbav2|twohot|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3) ;;
+  simbav2|twohot|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_cpo) ;;
   *) echo "Unknown variant: $variant" >&2; exit 2 ;;
 esac
 

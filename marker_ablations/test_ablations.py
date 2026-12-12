@@ -7,6 +7,7 @@ from torch import nn
 from .simbav2 import Backbone,HyperDense,project_weights,SimbaBuilder
 from .twohot import TwoHot,symlog,symexp,TwoHotBuilder,TwoHotModel,TwoHotModel10
 from .agents import AblationAgent
+from .cpo import CPOAgent, CPOCentralValue, actor_loss_cpo
 from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
 from .fasttd3 import (
     EmpiricalNormalizer,
@@ -313,5 +314,154 @@ class Tests(unittest.TestCase):
         self.assertTrue(all(torch.isfinite(param.grad).all() for param in critic.parameters() if param.grad is not None))
         actor_sd=copy.deepcopy(actor.state_dict());actor.load_state_dict(actor_sd,strict=True)
         critic_sd=copy.deepcopy(critic.state_dict());critic.load_state_dict(critic_sd,strict=True)
+
+
+    def test_cpo_actor_loss_masks_sign_and_overflow(self):
+        n = 8
+        old_neglogp = torch.zeros(n)
+        cur_neglogp = nn.Parameter(torch.full((n,), 2.0))
+        adv = torch.tensor([1.0, -1.0, 100.0, 0.5, 1.0, 1.0, 1.0, 1.0])
+        leader_on = torch.tensor([True, False, False, False, False, False, False, False])
+        off_pol = torch.tensor([False, True, False, False, False, False, False, False])
+        awac = torch.tensor([False, False, True, True, False, False, False, False])
+        foll_on = torch.tensor([False, False, False, False, True, True, False, False])
+        # last 2 rows all False -> zero loss and zero grad
+        with torch.cuda.amp.autocast(enabled=False):
+            loss, info = actor_loss_cpo(
+                old_neglogp,
+                cur_neglogp,
+                adv,
+                True,
+                0.1,
+                off_pol,
+                awac,
+                leader_on,
+                foll_on,
+                lambda_awac=0.2,
+                lambda_ppo=0.0,
+                awac_max=100.0,
+                awac_alpha=1.0,
+                awac_beta=0.001,
+                awac_gamma=1.0,
+                enable_w=False,
+            )
+        self.assertTrue(torch.isfinite(loss).all())
+        self.assertEqual(float(loss[6]), 0.0)
+        self.assertEqual(float(loss[7]), 0.0)
+        # On awac rows: minimizing loss reduces action_neglogp (= maximizes log pi)
+        # Row 2 has adv=100.0 -> exp(500) clamped to awac_max=100.0 -> grad = 0.001 * 100.0 = 0.1
+        loss.sum().backward()
+        self.assertAlmostEqual(float(cur_neglogp.grad[2]), 0.1, places=5)
+        self.assertGreater(float(cur_neglogp.grad[3]), 0.0)
+        self.assertEqual(float(cur_neglogp.grad[6]), 0.0)
+        self.assertEqual(float(cur_neglogp.grad[7]), 0.0)
+        self.assertAlmostEqual(float(info["awac_clipped_frac"]), 0.5, places=5)
+
+    def test_cpo_augment_batch_asymmetric_states_and_masks(self):
+        agent = object.__new__(CPOAgent)
+        agent.num_actors = 6
+        agent.intr_coef_block_size = 2
+        agent.horizon_length = 2
+        agent.gamma = 0.99
+        agent.config = {"off_policy_ratio": 1.0}
+        agent.multi_gpu = False
+        agent.intr_reward_coef_embd = torch.tensor(
+            [[50.0], [50.0], [25.0], [25.0], [0.0], [0.0]], dtype=torch.float32
+        )
+        agent.intr_reward_coef = torch.tensor([0.1, 0.1, 0.05, 0.05, 0.0, 0.0], dtype=torch.float32)
+
+        # orig_len = 6 * 2 = 12 rows (block_len = 2 * 2 = 4)
+        obs_body = torch.arange(12 * 3, dtype=torch.float32).reshape(12, 3)
+        state_body = torch.arange(12 * 4, dtype=torch.float32).reshape(12, 4) + 100.0
+        emb_flat = agent.intr_reward_coef_embd.repeat_interleave(2, dim=0)
+        batch_dict = {
+            "obses": torch.cat([obs_body, emb_flat], dim=-1),
+            "states": torch.cat([state_body, emb_flat], dim=-1),
+            "actions": torch.arange(12 * 2, dtype=torch.float32).reshape(12, 2),
+            "neglogpacs": torch.arange(12, dtype=torch.float32),
+            "dones": torch.zeros(12),
+            "mus": torch.zeros(12, 2),
+            "sigmas": torch.ones(12, 2),
+            "values": torch.zeros(12, 1),
+            "returns": torch.ones(12, 1),
+            "played_frames": 12,
+            "step_time": 0.1,
+        }
+        extras = {
+            "rewards": torch.arange(2 * 6, dtype=torch.float32).reshape(2, 6, 1),
+            "obs": batch_dict["obses"].reshape(6, 2, 4).transpose(0, 1).clone(),
+            "states": batch_dict["states"].reshape(6, 2, 5).transpose(0, 1).clone(),
+            "last_obs": {
+                "obs": torch.cat([torch.arange(6 * 3, dtype=torch.float32).reshape(6, 3), agent.intr_reward_coef_embd], dim=-1),
+                "states": torch.cat([torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4) + 50.0, agent.intr_reward_coef_embd], dim=-1),
+            },
+            "dones": torch.zeros(2, 6),
+            "last_dones": torch.zeros(6),
+            "mb_intr_rewards": None,
+        }
+        extras_obs_before = extras["obs"].clone()
+        extras_states_before = extras["states"].clone()
+        agent.get_values = lambda inp, rnn_states=None: torch.ones(len(inp["obs"]), 1)
+
+        out = agent.augment_batch_for_mixed_expl(batch_dict, extras, repeat_idxs=[0, 0, 1])
+        # Copy 0: 12 rows (8 follower_on + 4 leader_on)
+        # Copy 1: 8 awac rows (first 2 blocks = 8 rows)
+        # Copy 2: 4 off_policy rows (block 0 of roll 1 -> leader evaluates follower 0)
+        self.assertEqual(len(out["obses"]), 24)
+        self.assertEqual(len(out["states"]), 24)
+        m_f = out["follower_online_mask"]
+        m_l = out["leader_online_mask"]
+        m_a = out["awac_mask"]
+        m_o = out["off_policy_mask"]
+        self.assertTrue(bool(((m_f.int() + m_l.int() + m_a.int() + m_o.int()) == 1).all()))
+        self.assertEqual((int(m_f.sum()), int(m_l.sum()), int(m_a.sum()), int(m_o.sum())), (8, 4, 8, 4))
+        # On awac_mask, body comes from leader (rows 8:12), embd comes from followers (50, 25)
+        leader_obs_body = obs_body[8:12].repeat(2, 1)
+        leader_state_body = state_body[8:12].repeat(2, 1)
+        torch.testing.assert_close(out["obses"][m_a, :-1], leader_obs_body)
+        torch.testing.assert_close(out["states"][m_a, :-1], leader_state_body)
+        torch.testing.assert_close(out["obses"][m_a, -1], torch.tensor([50., 50., 50., 50., 25., 25., 25., 25.]))
+        torch.testing.assert_close(out["states"][m_a, -1], torch.tensor([50., 50., 50., 50., 25., 25., 25., 25.]))
+        # On off_policy_mask, embd must be leader (0.0)
+        torch.testing.assert_close(out["obses"][m_o, -1], torch.zeros(4))
+        torch.testing.assert_close(out["states"][m_o, -1], torch.zeros(4))
+        # Extras must not be mutated
+        torch.testing.assert_close(extras["obs"], extras_obs_before)
+        torch.testing.assert_close(extras["states"], extras_states_before)
+
+    def test_cpo_central_value_masks_out_awac(self):
+        cv = object.__new__(CPOCentralValue)
+        nn.Module.__init__(cv)
+        cv.multi_gpu = False
+        cv.seq_length = 1
+        cv.e_clip = 0.2
+        cv.clip_value = False
+        cv.truncate_grads = False
+        cv.grad_norm = 1.0
+        lin = nn.Linear(4, 1, bias=False)
+        nn.init.zeros_(lin.weight)
+
+        class DummyModel(nn.Module):
+            def __init__(self, layer):
+                super().__init__()
+                self.layer = layer
+            def forward(self, d):
+                return {"values": self.layer(d["obs"])}
+
+        cv.model = DummyModel(lin)
+        cv.optimizer = torch.optim.SGD(cv.model.parameters(), lr=0.1)
+        cv._preproc_obs = lambda x: x
+        # Only rows 2, 3 are masked out (critic_mask=False); they carry huge returns
+        batch = {
+            "obs": torch.ones(4, 4),
+            "old_values": torch.zeros(4, 1),
+            "returns": torch.tensor([[0.0], [0.0], [1e4], [1e4]]),
+            "actions": torch.zeros(4, 2),
+            "dones": torch.zeros(4),
+            "critic_mask": torch.tensor([True, True, False, False]),
+        }
+        loss = cv.calc_gradients(batch)
+        self.assertAlmostEqual(float(loss), 0.0, places=6)
+        torch.testing.assert_close(lin.weight, torch.zeros_like(lin.weight))
 
 if __name__=='__main__':unittest.main()

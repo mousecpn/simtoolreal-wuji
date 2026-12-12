@@ -13,6 +13,7 @@ VARIANTS = [
     "mlp_reset_dropped",
     "mlp_horizon_gamma",
     "mlp_fasttd3",
+    "mlp_cpo",
 ]
 
 
@@ -31,13 +32,19 @@ def setup(variant: str) -> None:
         from .mixed_reset import SimToolRealMixedReset
 
         isaacgymenvs.tasks.isaacgym_task_map["SimToolReal"] = SimToolRealMixedReset
-    if variant in ("simbav2", "twohot", "twohot_mixed_reset"):
+    if variant in ("simbav2", "twohot", "twohot_mixed_reset", "mlp_cpo"):
         native_runner = torch_runner.Runner
+        if variant == "mlp_cpo":
+            from .cpo import CPOAgent
+
+            agent_cls = CPOAgent
+        else:
+            agent_cls = AblationAgent
 
         class VariantRunner(native_runner):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                self.algo_factory.register_builder("a2c_continuous", lambda **kw: AblationAgent(**kw))
+                self.algo_factory.register_builder("a2c_continuous", lambda **kw: agent_cls(**kw))
 
         torch_runner.Runner = VariantRunner
 
@@ -99,6 +106,16 @@ def main() -> None:
         ]
     elif args.variant == "mlp_fasttd3":
         common += ["task.env.numEnvs=4096"]
+    elif args.variant == "mlp_cpo":
+        common += [
+            "+train.params.config.cpo_lambda_awac=0.2",
+            "+train.params.config.cpo_lambda_ppo=0.0",
+            "+train.params.config.cpo_awac_max=100.0",
+            "+train.params.config.cpo_awac_alpha=1.0",
+            "+train.params.config.cpo_awac_beta=0.001",
+            "+train.params.config.cpo_awac_gamma=1.0",
+            "+train.params.config.cpo_enable_w=False",
+        ]
 
     sys.argv = [sys.argv[0]] + common + hydra_args
     config_dir = Path(__file__).resolve().parents[1] / "isaacgymenvs/cfg"
@@ -118,16 +135,31 @@ def main() -> None:
                 if args.variant == "twohot_mixed_reset"
                 else "isaacgymenvs.tasks.simtoolreal.env.SimToolReal"
             ),
-            algo="FastTD3 (C51 101 atoms)" if args.variant == "mlp_fasttd3" else "SAPG (native rl_games)",
+            algo=(
+                "FastTD3 (C51 101 atoms)"
+                if args.variant == "mlp_fasttd3"
+                else ("CPO (Coupled Policy Optimization)" if args.variant == "mlp_cpo" else "SAPG (native rl_games)")
+            ),
             critic=(
                 "scalar native loss"
-                if args.variant in ("simbav2", "mlp_envs8192", "mlp_relaxed_ppo", "mlp_reset_dropped", "mlp_horizon_gamma")
+                if args.variant in ("simbav2", "mlp_envs8192", "mlp_relaxed_ppo", "mlp_reset_dropped", "mlp_horizon_gamma", "mlp_cpo")
                 else ("twin C51 distributional Q" if args.variant == "mlp_fasttd3" else "symlog two-hot cross-entropy, 255 bins [-20,20]")
             ),
             official_simbav2_commit="86899c277cdc697b2b02d827243de1ea93f20a1d",
         )
         if args.variant == "twohot_mixed_reset":
             meta["mixed_reset"] = dict(prob=0.4, capacity=8192, min_buffer_size=256, min_stable_steps=15)
+        elif args.variant == "mlp_cpo":
+            meta["cpo"] = dict(
+                lambda_awac=0.2,
+                lambda_ppo=0.0,
+                awac_max=100.0,
+                awac_alpha=1.0,
+                awac_beta=0.001,
+                awac_gamma=1.0,
+                enable_w=False,
+                scheduler_kl_data="no_awac",
+            )
         (out / "variant.json").write_text(json.dumps(meta, indent=2) + "\n")
 
         if args.variant == "mlp_fasttd3":

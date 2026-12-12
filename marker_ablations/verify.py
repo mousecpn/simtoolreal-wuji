@@ -14,6 +14,7 @@ VARIANTS = [
     "mlp_reset_dropped",
     "mlp_horizon_gamma",
     "mlp_fasttd3",
+    "mlp_cpo",
 ]
 
 
@@ -96,6 +97,22 @@ def main():
         ac["config"]["horizon_length"] = bc["config"]["horizon_length"]
         ac["config"]["seq_length"] = bc["config"]["seq_length"]
         ac["config"]["gamma"] = bc["config"]["gamma"]
+    elif args.variant == "mlp_cpo":
+        expected_cpo = dict(
+            cpo_lambda_awac=0.2,
+            cpo_lambda_ppo=0.0,
+            cpo_awac_max=100.0,
+            cpo_awac_alpha=1.0,
+            cpo_awac_beta=0.001,
+            cpo_awac_gamma=1.0,
+            cpo_enable_w=False,
+        )
+        for k, v in expected_cpo.items():
+            got = ac["config"].pop(k)
+            if isinstance(v, bool):
+                assert got is v, f"Expected {k}={v}, got {got}"
+            else:
+                assert abs(float(got) - v) < 1e-12, f"Expected {k}={v}, got {got}"
 
     assert ac == bc, "Unexpected change in training hyperparameters"
 
@@ -230,6 +247,20 @@ def main():
         assert inhand_frac and all(torch.isfinite(torch.tensor(x.value)) for x in inhand_frac)
         report["mixed_reset_buffer_size_last"] = buf_sz[-1].value
         report["mixed_reset_inhand_fraction_last"] = inhand_frac[-1].value
+    if args.variant == "mlp_cpo":
+        cpo_tags = [
+            "cpo/awac_loss",
+            "cpo/ppo_loss",
+            "cpo/follower_ppo_loss",
+            "cpo/leader_follower_kl",
+        ]
+        cpo_summary = {}
+        for tag in cpo_tags:
+            vals = e.Scalars(tag)
+            assert vals and all(torch.isfinite(torch.tensor(x.value)) for x in vals), f"Invalid CPO tag {tag}"
+            cpo_summary[tag] = vals[-1].value
+        assert any(x.value > 0.0 for x in e.Scalars("cpo/awac_loss")), "Expected positive cpo/awac_loss"
+        report["cpo_metrics_last"] = cpo_summary
 
     (run / "ablation_validation.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
