@@ -415,7 +415,8 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
     )
 
     device = torch.device(env.rl_device)
-    exp_dir = Path(train_dir) / "0_marker_mlp_fasttd3"
+    exp_name = str(cfg.train.params.config.name)
+    exp_dir = Path(train_dir) / exp_name
     nn_dir = exp_dir / "nn"
     summaries_dir = exp_dir / "summaries"
     nn_dir.mkdir(parents=True, exist_ok=True)
@@ -611,10 +612,15 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
             writer.add_scalar("fasttd3/pre_tanh_abs_mean", last_pre_tanh_abs, total_frames)
             writer.add_scalar("fasttd3/buffer_size", float(replay.size), total_frames)
             writer.add_scalar("fasttd3/fps", fps, total_frames)
+            mr_extras = env.extras.get("mixed_reset") if hasattr(env, "extras") else None
+            if isinstance(mr_extras, dict):
+                for k, v in mr_extras.items():
+                    writer.add_scalar(f"mixed_reset/{k}/frame", float(v), total_frames)
 
+            tag = "[FastTD3-v3]" if exp_name == "0_marker_mlp_fasttd3_v3" else "[FastTD3-v2]"
             if max_epochs <= 10 or epoch % 50 == 0 or epoch == max_epochs:
                 print(
-                    f"[FastTD3-v2] ep={epoch}/{max_epochs} frames={total_frames} ret={mean_ret:.2f} "
+                    f"{tag} ep={epoch}/{max_epochs} frames={total_frames} ret={mean_ret:.2f} "
                     f"succ={mean_succ:.4f} tol={tol:.4f} qf={last_qf_loss:.4f} act={last_actor_loss:.4f} "
                     f"q_mean={last_q_mean:.3f} sat={last_act_sat:.3f} buf={replay.size} fps={fps:.0f} "
                     f"elapsed={time.time()-start_time:.1f}s",
@@ -622,7 +628,7 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
                 )
 
             if epoch % save_frequency == 0 or epoch == max_epochs:
-                ckpt_path = nn_dir / f"last_0_marker_mlp_fasttd3_ep_{epoch}.pth"
+                ckpt_path = nn_dir / f"last_{exp_name}_ep_{epoch}.pth"
                 torch.save(
                     {
                         "epoch": epoch,

@@ -16,7 +16,7 @@ runtime=/home/ps2338/.conda/envs/dexanytwist
 python_bin=/home/ps2338/simtoolreal-gym-marker/.venv/bin/python
 variant="${1:?variant required}"
 case "$variant" in
-  simbav2|twohot|twohot_10|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_cpo|mlp_relaxed_horizon|twohot_mixed_reset_relaxed|twohot_mixed_reset_horizon|twohot_mixed_reset_relaxed_horizon|mlp_flashsac) ;;
+  simbav2|twohot|twohot_10|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_fasttd3_v3|mlp_cpo|mlp_relaxed_horizon|twohot_mixed_reset_relaxed|twohot_mixed_reset_horizon|twohot_mixed_reset_relaxed_horizon|mlp_flashsac) ;;
   *) echo "Unknown variant: $variant" >&2; exit 2 ;;
 esac
 
@@ -51,6 +51,12 @@ case "$variant" in
   mlp_fasttd3)
     smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1
       +fasttd3.batch_size=1024 +fasttd3.buffer_size=8192 +fasttd3.learning_starts=512 +fasttd3.num_updates=4 +fasttd3.actor_warmup_epochs=1)
+    full_args=(task.env.numEnvs=4096 train.params.config.max_epochs=5000)
+    contract_ckpt=()
+    ;;
+  mlp_fasttd3_v3)
+    smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1
+      ++fasttd3.batch_size=1024 ++fasttd3.buffer_size=8192 ++fasttd3.learning_starts=512 ++fasttd3.num_updates=8 ++fasttd3.actor_warmup_epochs=1)
     full_args=(task.env.numEnvs=4096 train.params.config.max_epochs=5000)
     contract_ckpt=()
     ;;

@@ -126,7 +126,7 @@ def main():
     e = EventAccumulator(str(summaries[0]), size_guidance={"scalars": 0})
     e.Reload()
 
-    if args.variant == "mlp_fasttd3":
+    if args.variant in ("mlp_fasttd3", "mlp_fasttd3_v3"):
         assert c["epoch"] >= 2 and c["actor_optimizer"]["state"] and c["critic_optimizer"]["state"]
         actor = FastTD3Actor(140, 29)
         critic = FastTD3Critic(162, 29, num_atoms=101, v_min=-10.0, v_max=10.0)
@@ -179,6 +179,15 @@ def main():
             pre_tanh_abs_means=scalars_map["fasttd3/pre_tanh_abs_mean"],
             native_task_source_sha256=hashlib.sha256((root / "isaacgymenvs/tasks/simtoolreal/env.py").read_bytes()).hexdigest(),
         )
+        if args.variant == "mlp_fasttd3_v3":
+            assert abs(float(actual["fasttd3"]["gamma"]) - 0.995) < 1e-12
+            buf_sz = e.Scalars("mixed_reset/buffer_size/frame")
+            inhand_frac = e.Scalars("mixed_reset/active_inhand_fraction/frame")
+            assert buf_sz and all(torch.isfinite(torch.tensor(x.value)) for x in buf_sz)
+            assert inhand_frac and all(torch.isfinite(torch.tensor(x.value)) for x in inhand_frac)
+            report["fasttd3_gamma"] = float(actual["fasttd3"]["gamma"])
+            report["mixed_reset_buffer_size_last"] = buf_sz[-1].value
+            report["mixed_reset_inhand_fraction_last"] = inhand_frac[-1].value
         (run / "ablation_validation.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
         return

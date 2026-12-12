@@ -552,4 +552,11 @@ class Tests(unittest.TestCase):
         self.assertIn("twohot_mixed_reset_relaxed_horizon", RELAXED_PPO_VARIANTS)
         self.assertIn("twohot_mixed_reset_relaxed_horizon", HORIZON_GAMMA_VARIANTS)
 
+    def test_fasttd3_v3_variant_sets(self):
+        self.assertIn("mlp_fasttd3_v3", VARIANTS)
+        self.assertIn("mlp_fasttd3_v3", MIXED_RESET_VARIANTS)
+        self.assertNotIn("mlp_fasttd3_v3", TWOHOT_VARIANTS)
+        self.assertNotIn("mlp_fasttd3_v3", RELAXED_PPO_VARIANTS)
+        self.assertNotIn("mlp_fasttd3_v3", HORIZON_GAMMA_VARIANTS)
+
 if __name__=='__main__':unittest.main()
