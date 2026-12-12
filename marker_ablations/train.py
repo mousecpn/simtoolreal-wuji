@@ -1,8 +1,35 @@
-"""Run original Isaac Gym marker SAPG or FastTD3 with one explicitly selected ablation."""
+"""Run original Isaac Gym marker SAPG or off-policy baselines with one selected ablation."""
 import argparse
 from pathlib import Path
 import sys
 import json
+
+TWOHOT_VARIANTS = {
+    "twohot",
+    "twohot_10",
+    "twohot_mixed_reset",
+    "twohot_mixed_reset_relaxed",
+    "twohot_mixed_reset_horizon",
+    "twohot_mixed_reset_relaxed_horizon",
+}
+MIXED_RESET_VARIANTS = {
+    "twohot_mixed_reset",
+    "twohot_mixed_reset_relaxed",
+    "twohot_mixed_reset_horizon",
+    "twohot_mixed_reset_relaxed_horizon",
+}
+RELAXED_PPO_VARIANTS = {
+    "mlp_relaxed_ppo",
+    "mlp_relaxed_horizon",
+    "twohot_mixed_reset_relaxed",
+    "twohot_mixed_reset_relaxed_horizon",
+}
+HORIZON_GAMMA_VARIANTS = {
+    "mlp_horizon_gamma",
+    "mlp_relaxed_horizon",
+    "twohot_mixed_reset_horizon",
+    "twohot_mixed_reset_relaxed_horizon",
+}
 
 VARIANTS = [
     "simbav2",
@@ -15,6 +42,11 @@ VARIANTS = [
     "mlp_horizon_gamma",
     "mlp_fasttd3",
     "mlp_cpo",
+    "mlp_relaxed_horizon",
+    "twohot_mixed_reset_relaxed",
+    "twohot_mixed_reset_horizon",
+    "twohot_mixed_reset_relaxed_horizon",
+    "mlp_flashsac",
 ]
 
 
@@ -29,12 +61,12 @@ def setup(variant: str) -> None:
     model_builder.register_network("marker_twohot", TwoHotBuilder)
     model_builder.register_model("marker_twohot_value", TwoHotModel)
     model_builder.register_model("marker_twohot_value_10", TwoHotModel10)
-    if variant == "twohot_mixed_reset":
+    if variant in MIXED_RESET_VARIANTS:
         import isaacgymenvs.tasks
         from .mixed_reset import SimToolRealMixedReset
 
         isaacgymenvs.tasks.isaacgym_task_map["SimToolReal"] = SimToolRealMixedReset
-    if variant in ("simbav2", "twohot", "twohot_10", "twohot_mixed_reset", "mlp_cpo"):
+    if variant in ({"simbav2", "mlp_cpo"} | TWOHOT_VARIANTS):
         native_runner = torch_runner.Runner
         if variant == "mlp_cpo":
             from .cpo import CPOAgent
@@ -81,7 +113,7 @@ def main() -> None:
             "train.params.config.central_value_config.network.name=marker_twohot",
             "+train.params.config.central_value_config.model.name=marker_twohot_value_10",
         ]
-    elif args.variant in ("twohot", "twohot_mixed_reset"):
+    elif args.variant in TWOHOT_VARIANTS:
         common += [
             "train.params.config.central_value_config.network.name=marker_twohot",
             "+train.params.config.central_value_config.model.name=marker_twohot_value",
@@ -93,25 +125,9 @@ def main() -> None:
             "train.params.config.minibatch_size=32768",
             "train.params.config.central_value_config.minibatch_size=32768",
         ]
-    elif args.variant == "mlp_relaxed_ppo":
-        common += [
-            "train.params.config.central_value_config.learning_rate=3e-4",
-            "train.params.config.mini_epochs=4",
-            "train.params.config.central_value_config.mini_epochs=4",
-            "train.params.config.minibatch_size=49152",
-            "train.params.config.central_value_config.minibatch_size=49152",
-            "train.params.config.e_clip=0.2",
-            "train.params.config.kl_threshold=0.025",
-        ]
     elif args.variant == "mlp_reset_dropped":
         common += ["task.env.resetWhenDropped=True"]
-    elif args.variant == "mlp_horizon_gamma":
-        common += [
-            "train.params.config.horizon_length=32",
-            "train.params.config.seq_length=32",
-            "train.params.config.gamma=0.995",
-        ]
-    elif args.variant == "mlp_fasttd3":
+    elif args.variant in ("mlp_fasttd3", "mlp_flashsac"):
         common += ["task.env.numEnvs=4096"]
     elif args.variant == "mlp_cpo":
         common += [
@@ -124,6 +140,23 @@ def main() -> None:
             "+train.params.config.cpo_enable_w=False",
         ]
 
+    if args.variant in RELAXED_PPO_VARIANTS:
+        common += [
+            "train.params.config.central_value_config.learning_rate=3e-4",
+            "train.params.config.mini_epochs=4",
+            "train.params.config.central_value_config.mini_epochs=4",
+            "train.params.config.minibatch_size=49152",
+            "train.params.config.central_value_config.minibatch_size=49152",
+            "train.params.config.e_clip=0.2",
+            "train.params.config.kl_threshold=0.025",
+        ]
+    if args.variant in HORIZON_GAMMA_VARIANTS:
+        common += [
+            "train.params.config.horizon_length=32",
+            "train.params.config.seq_length=32",
+            "train.params.config.gamma=0.995",
+        ]
+
     sys.argv = [sys.argv[0]] + common + hydra_args
     config_dir = Path(__file__).resolve().parents[1] / "isaacgymenvs/cfg"
 
@@ -133,36 +166,40 @@ def main() -> None:
         assert cfg.train.params.config.marker_variant == args.variant
         assert "rnn" not in cfg.train.params.network
         out = Path(HydraConfig.get().runtime.output_dir)
+        if args.variant == "mlp_fasttd3":
+            algo_name = "FastTD3 v2 (symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
+            critic_name = "twin symlog two-hot distributional Q [-10,10] (101 bins)"
+        elif args.variant == "mlp_flashsac":
+            algo_name = "FlashSAC (InvertedRes+BN+RMSNorm, CBVP, unified target_std=0.18, symlog two-hot [-10,10], tau=0.05, n_step=3)"
+            critic_name = "twin InvertedRes+BN+RMSNorm symlog two-hot distributional Q [-10,10] (101 bins)"
+        elif args.variant == "mlp_cpo":
+            algo_name = "CPO (Coupled Policy Optimization)"
+            critic_name = "scalar native loss"
+        else:
+            algo_name = "SAPG (native rl_games)"
+            if args.variant == "twohot_10":
+                critic_name = "symlog two-hot cross-entropy, 255 bins [-10,10]"
+            elif args.variant in TWOHOT_VARIANTS:
+                critic_name = "symlog two-hot cross-entropy, 255 bins [-20,20]"
+            else:
+                critic_name = "scalar native loss"
+
         meta = dict(
             variant=args.variant,
             epochs=cfg.train.params.config.max_epochs,
             num_envs=cfg.task.env.numEnvs,
             native_task=(
                 "marker_ablations.mixed_reset.SimToolRealMixedReset"
-                if args.variant == "twohot_mixed_reset"
+                if args.variant in MIXED_RESET_VARIANTS
                 else "isaacgymenvs.tasks.simtoolreal.env.SimToolReal"
             ),
-            algo=(
-                "FastTD3 v2 (symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
-                if args.variant == "mlp_fasttd3"
-                else ("CPO (Coupled Policy Optimization)" if args.variant == "mlp_cpo" else "SAPG (native rl_games)")
-            ),
-            critic=(
-                "scalar native loss"
-                if args.variant in ("simbav2", "mlp_envs8192", "mlp_relaxed_ppo", "mlp_reset_dropped", "mlp_horizon_gamma", "mlp_cpo")
-                else (
-                    "twin symlog two-hot distributional Q [-10,10] (101 bins)"
-                    if args.variant == "mlp_fasttd3"
-                    else (
-                        "symlog two-hot cross-entropy, 255 bins [-10,10]"
-                        if args.variant == "twohot_10"
-                        else "symlog two-hot cross-entropy, 255 bins [-20,20]"
-                    )
-                )
-            ),
+            algo=algo_name,
+            critic=critic_name,
+            relaxed_ppo=args.variant in RELAXED_PPO_VARIANTS,
+            horizon_gamma=args.variant in HORIZON_GAMMA_VARIANTS,
             official_simbav2_commit="86899c277cdc697b2b02d827243de1ea93f20a1d",
         )
-        if args.variant == "twohot_mixed_reset":
+        if args.variant in MIXED_RESET_VARIANTS:
             meta["mixed_reset"] = dict(prob=0.4, capacity=8192, min_buffer_size=256, min_stable_steps=15)
         elif args.variant == "mlp_cpo":
             meta["cpo"] = dict(
@@ -182,6 +219,11 @@ def main() -> None:
 
             train_dir = cfg.train.params.config.get("train_dir", str(out / "runs"))
             run_fasttd3(cfg, out, train_dir)
+        elif args.variant == "mlp_flashsac":
+            from .flashsac import run_flashsac
+
+            train_dir = cfg.train.params.config.get("train_dir", str(out / "runs"))
+            run_flashsac(cfg, out, train_dir)
         else:
             from isaacgymenvs.train import launch_rlg_hydra
 

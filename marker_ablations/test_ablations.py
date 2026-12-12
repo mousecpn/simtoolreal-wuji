@@ -9,6 +9,14 @@ from .twohot import TwoHot,symlog,symexp,TwoHotBuilder,TwoHotModel,TwoHotModel10
 from .agents import AblationAgent
 from .cpo import CPOAgent, CPOCentralValue, actor_loss_cpo
 from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
+from .flashsac import FlashSACActor, FlashSACCritic, InvertedResidualBlock, RMSNorm
+from .train import (
+    HORIZON_GAMMA_VARIANTS,
+    MIXED_RESET_VARIANTS,
+    RELAXED_PPO_VARIANTS,
+    TWOHOT_VARIANTS,
+    VARIANTS,
+)
 from .fasttd3 import (
     EmpiricalNormalizer,
     FastTD3Actor,
@@ -474,5 +482,74 @@ class Tests(unittest.TestCase):
         loss = cv.calc_gradients(batch)
         self.assertAlmostEqual(float(loss), 0.0, places=6)
         torch.testing.assert_close(lin.weight, torch.zeros_like(lin.weight))
+
+    def test_flashsac_modules_zero_init_cbvp_and_logprob(self):
+        torch.manual_seed(0)
+        norm = RMSNorm(16)
+        x = torch.randn(8, 16) * 5.0
+        y = norm(x)
+        self.assertEqual(y.shape, (8, 16))
+        self.assertTrue(torch.isfinite(y).all())
+
+        blk = InvertedResidualBlock(16, expansion=2)
+        h = blk(torch.randn(12, 16))
+        self.assertEqual(h.shape, (12, 16))
+        self.assertTrue(torch.isfinite(h).all())
+
+        actor = FlashSACActor(obs_dim=10, act_dim=4, hidden_dim=32, num_blocks=2, expansion=2)
+        critic = FlashSACCritic(state_dim=14, act_dim=4, num_atoms=101, v_min=-10.0, v_max=10.0, hidden_dim=32, num_blocks=2, expansion=2)
+        actor.eval()
+        critic.eval()
+        with torch.no_grad():
+            q1, q2 = critic.q_values(torch.randn(16, 14), torch.randn(16, 4))
+            torch.testing.assert_close(q1, torch.zeros(16, 1), atol=1e-6, rtol=1e-6)
+            torch.testing.assert_close(q2, torch.zeros(16, 1), atol=1e-6, rtol=1e-6)
+            act, logp, mean = actor.sample_and_log_prob(torch.randn(16, 10), deterministic=True)
+            self.assertEqual(act.shape, (16, 4))
+            self.assertEqual(logp.shape, (16, 1))
+            self.assertTrue(bool((act.abs() <= 1.0).all()))
+            self.assertTrue(torch.isfinite(logp).all())
+            self.assertLess(float(act.abs().max()), 0.05)
+
+        # Verify extreme pre-tanh mean values remain finite in log_prob and CBVP backward passes
+        actor.train()
+        critic.train()
+        obs_b = torch.randn(32, 10) * 100.0
+        st_b = torch.randn(32, 14)
+        nst_b = torch.randn(32, 14)
+        a_b, lp_b, pre_b = actor.sample_and_log_prob(obs_b, deterministic=False)
+        self.assertTrue(torch.isfinite(lp_b).all())
+        states_cb = torch.cat([st_b, nst_b], dim=0)
+        acts_cb = torch.cat([a_b.detach(), a_b.detach()], dim=0)
+        l1_cb, l2_cb = critic(states_cb, acts_cb)
+        targets = torch.linspace(-50.0, 50.0, 32)
+        tprobs, _ = twohot_symlog_encode(targets, critic.support)
+        qf_loss = -(tprobs * torch.nn.functional.log_softmax(l1_cb[:32], dim=-1)).sum(-1).mean() - (
+            tprobs * torch.nn.functional.log_softmax(l2_cb[:32], dim=-1)
+        ).sum(-1).mean()
+        qf_loss.backward()
+        self.assertTrue(all(torch.isfinite(param.grad).all() for param in critic.parameters() if param.grad is not None))
+
+        q1_pi, q2_pi = critic.q_values(st_b, a_b)
+        act_loss = (0.05 * lp_b - torch.minimum(q1_pi, q2_pi)).mean() + 1e-4 * pre_b.square().mean()
+        act_loss.backward()
+        self.assertTrue(all(torch.isfinite(param.grad).all() for param in actor.parameters() if param.grad is not None))
+
+    def test_combined_variant_sets(self):
+        for v in [
+            "mlp_relaxed_horizon",
+            "twohot_mixed_reset_relaxed",
+            "twohot_mixed_reset_horizon",
+            "twohot_mixed_reset_relaxed_horizon",
+            "mlp_flashsac",
+        ]:
+            self.assertIn(v, VARIANTS)
+        self.assertIn("mlp_relaxed_horizon", RELAXED_PPO_VARIANTS)
+        self.assertIn("mlp_relaxed_horizon", HORIZON_GAMMA_VARIANTS)
+        self.assertNotIn("mlp_relaxed_horizon", TWOHOT_VARIANTS)
+        self.assertIn("twohot_mixed_reset_relaxed_horizon", TWOHOT_VARIANTS)
+        self.assertIn("twohot_mixed_reset_relaxed_horizon", MIXED_RESET_VARIANTS)
+        self.assertIn("twohot_mixed_reset_relaxed_horizon", RELAXED_PPO_VARIANTS)
+        self.assertIn("twohot_mixed_reset_relaxed_horizon", HORIZON_GAMMA_VARIANTS)
 
 if __name__=='__main__':unittest.main()

@@ -5,18 +5,13 @@ import copy
 import hashlib
 from pathlib import Path
 
-VARIANTS = [
-    "simbav2",
-    "twohot",
-    "twohot_10",
-    "twohot_mixed_reset",
-    "mlp_envs8192",
-    "mlp_relaxed_ppo",
-    "mlp_reset_dropped",
-    "mlp_horizon_gamma",
-    "mlp_fasttd3",
-    "mlp_cpo",
-]
+from .train import (
+    VARIANTS,
+    TWOHOT_VARIANTS,
+    MIXED_RESET_VARIANTS,
+    RELAXED_PPO_VARIANTS,
+    HORIZON_GAMMA_VARIANTS,
+)
 
 
 def main():
@@ -35,6 +30,7 @@ def main():
     from .simbav2 import SimbaBuilder, HyperDense
     from .twohot import TwoHotBuilder, TwoHotModel, TwoHotModel10
     from .fasttd3 import FastTD3Actor, FastTD3Critic
+    from .flashsac import FlashSACActor, FlashSACCritic
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
     root = Path(__file__).resolve().parents[1]
@@ -73,7 +69,7 @@ def main():
         assert ac["config"]["central_value_config"]["network"]["name"] == "marker_simbav2"
         ac["network"]["name"] = bc["network"]["name"]
         ac["config"]["central_value_config"]["network"]["name"] = bc["config"]["central_value_config"]["network"]["name"]
-    elif args.variant in ("twohot", "twohot_10", "twohot_mixed_reset"):
+    elif args.variant in TWOHOT_VARIANTS:
         assert ac["network"] == bc["network"], "Two-hot changed the actor network"
         assert ac["config"]["central_value_config"]["network"]["name"] == "marker_twohot"
         expected_model = "marker_twohot_value_10" if args.variant == "twohot_10" else "marker_twohot_value"
@@ -82,24 +78,6 @@ def main():
     elif args.variant == "mlp_envs8192":
         num_blocks = actual["task"]["env"]["numEnvs"] // actual["train"]["params"]["config"]["expl_coef_block_size"]
         assert num_blocks == 4, f"Expected 4 SAPG blocks for mlp_envs8192, got {num_blocks}"
-    elif args.variant == "mlp_relaxed_ppo":
-        assert ac["config"]["mini_epochs"] == 4
-        assert ac["config"]["central_value_config"]["mini_epochs"] == 4
-        assert abs(float(ac["config"]["central_value_config"]["learning_rate"]) - 3e-4) < 1e-12
-        assert abs(float(ac["config"]["e_clip"]) - 0.2) < 1e-12
-        assert abs(float(ac["config"]["kl_threshold"]) - 0.025) < 1e-12
-        ac["config"]["mini_epochs"] = bc["config"]["mini_epochs"]
-        ac["config"]["central_value_config"]["mini_epochs"] = bc["config"]["central_value_config"]["mini_epochs"]
-        ac["config"]["central_value_config"]["learning_rate"] = bc["config"]["central_value_config"]["learning_rate"]
-        ac["config"]["e_clip"] = bc["config"]["e_clip"]
-        ac["config"]["kl_threshold"] = bc["config"]["kl_threshold"]
-    elif args.variant == "mlp_horizon_gamma":
-        assert ac["config"]["horizon_length"] == 32
-        assert ac["config"]["seq_length"] == 32
-        assert abs(float(ac["config"]["gamma"]) - 0.995) < 1e-12
-        ac["config"]["horizon_length"] = bc["config"]["horizon_length"]
-        ac["config"]["seq_length"] = bc["config"]["seq_length"]
-        ac["config"]["gamma"] = bc["config"]["gamma"]
     elif args.variant == "mlp_cpo":
         expected_cpo = dict(
             cpo_lambda_awac=0.2,
@@ -116,6 +94,26 @@ def main():
                 assert got is v, f"Expected {k}={v}, got {got}"
             else:
                 assert abs(float(got) - v) < 1e-12, f"Expected {k}={v}, got {got}"
+
+    if args.variant in RELAXED_PPO_VARIANTS:
+        assert ac["config"]["mini_epochs"] == 4
+        assert ac["config"]["central_value_config"]["mini_epochs"] == 4
+        assert abs(float(ac["config"]["central_value_config"]["learning_rate"]) - 3e-4) < 1e-12
+        assert abs(float(ac["config"]["e_clip"]) - 0.2) < 1e-12
+        assert abs(float(ac["config"]["kl_threshold"]) - 0.025) < 1e-12
+        ac["config"]["mini_epochs"] = bc["config"]["mini_epochs"]
+        ac["config"]["central_value_config"]["mini_epochs"] = bc["config"]["central_value_config"]["mini_epochs"]
+        ac["config"]["central_value_config"]["learning_rate"] = bc["config"]["central_value_config"]["learning_rate"]
+        ac["config"]["e_clip"] = bc["config"]["e_clip"]
+        ac["config"]["kl_threshold"] = bc["config"]["kl_threshold"]
+
+    if args.variant in HORIZON_GAMMA_VARIANTS:
+        assert ac["config"]["horizon_length"] == 32
+        assert ac["config"]["seq_length"] == 32
+        assert abs(float(ac["config"]["gamma"]) - 0.995) < 1e-12
+        ac["config"]["horizon_length"] = bc["config"]["horizon_length"]
+        ac["config"]["seq_length"] = bc["config"]["seq_length"]
+        ac["config"]["gamma"] = bc["config"]["gamma"]
 
     assert ac == bc, "Unexpected change in training hyperparameters"
 
@@ -185,6 +183,76 @@ def main():
         print(json.dumps(report, indent=2))
         return
 
+    if args.variant == "mlp_flashsac":
+        assert (
+            c["epoch"] >= 2
+            and c["actor_optimizer"]["state"]
+            and c["critic_optimizer"]["state"]
+            and c["alpha_optimizer"]["state"]
+            and torch.isfinite(c["log_alpha"]).all()
+        )
+        actor = FlashSACActor(140, 29)
+        critic = FlashSACCritic(162, 29, num_atoms=101, v_min=-10.0, v_max=10.0)
+        actor.load_state_dict(c["actor"], strict=True)
+        critic.load_state_dict(c["critic"], strict=True)
+        for model in [actor, critic]:
+            assert all(torch.isfinite(v).all() for v in model.state_dict().values() if torch.is_tensor(v))
+        actor.eval()
+        critic.eval()
+        with torch.no_grad():
+            acts, logp, pre_mean = actor.sample_and_log_prob(torch.randn(6, 140), deterministic=False)
+            q1, q2 = critic.q_values(torch.randn(6, 162), acts)
+            l1, l2 = critic(torch.randn(6, 162), acts)
+        assert acts.shape == (6, 29) and bool((acts.abs() <= 1.0 + 1e-6).all())
+        assert logp.shape == (6, 1) and pre_mean.shape == (6, 29)
+        assert q1.shape == (6, 1) and q2.shape == (6, 1)
+        assert l1.shape == (6, 101) and l2.shape == (6, 101)
+        assert torch.isfinite(acts).all() and torch.isfinite(logp).all() and torch.isfinite(q1).all() and torch.isfinite(q2).all()
+
+        required_tags = [
+            "info/epochs",
+            "rewards/step",
+            "mean_successes/frame",
+            "scalars/success_tolerance/frame",
+            "losses/qf_loss",
+            "losses/actor_loss",
+            "flashsac/q_mean",
+            "flashsac/alpha",
+            "flashsac/entropy",
+            "flashsac/target_entropy",
+            "flashsac/target_saturation_fraction",
+            "flashsac/action_sat_frac",
+            "flashsac/pre_tanh_abs_mean",
+        ]
+        scalars_map = {}
+        for tag in required_tags:
+            vals = e.Scalars(tag)
+            assert vals and all(torch.isfinite(torch.tensor(x.value)) for x in vals), f"Invalid tag {tag}"
+            scalars_map[tag] = [x.value for x in vals]
+        assert any(v > 0.0 for v in scalars_map["losses/qf_loss"]), "FlashSAC critic did not update"
+        assert all(v > 0.0 for v in scalars_map["flashsac/alpha"]), "FlashSAC alpha non-positive"
+        assert scalars_map["flashsac/action_sat_frac"][-1] < 0.5, "FlashSAC actor saturated"
+
+        report = dict(
+            status="passed",
+            variant=args.variant,
+            checkpoint=str(path),
+            checkpoint_epoch=int(c["epoch"]),
+            actor_parameters=sum(p_.numel() for p_ in actor.parameters()),
+            critic_parameters=sum(p_.numel() for p_ in critic.parameters()),
+            qf_losses=scalars_map["losses/qf_loss"],
+            actor_losses=scalars_map["losses/actor_loss"],
+            q_means=scalars_map["flashsac/q_mean"],
+            alphas=scalars_map["flashsac/alpha"],
+            entropies=scalars_map["flashsac/entropy"],
+            action_sat_fracs=scalars_map["flashsac/action_sat_frac"],
+            pre_tanh_abs_means=scalars_map["flashsac/pre_tanh_abs_mean"],
+            native_task_source_sha256=hashlib.sha256((root / "isaacgymenvs/tasks/simtoolreal/env.py").read_bytes()).hexdigest(),
+        )
+        (run / "ablation_validation.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2))
+        return
+
     c = c.get(0, c)
     params = actual["train"]["params"]
     num_blocks = actual["task"]["env"]["numEnvs"] // actual["train"]["params"]["config"]["expl_coef_block_size"]
@@ -224,7 +292,7 @@ def main():
                     maximum_norm_error = max(maximum_norm_error, float((layer.weight.norm(dim=1) - 1).abs().max()))
         assert maximum_norm_error < 2e-6, "Post-update normalization was not enforced"
         assert not hasattr(critic, "codec"), "Simba architecture ablation also changed critic objective"
-    elif args.variant in ("twohot", "twohot_10", "twohot_mixed_reset"):
+    elif args.variant in TWOHOT_VARIANTS:
         assert critic_out["logits"].shape == (num_blocks, 255)
         expected_low = -10.0 if args.variant == "twohot_10" else -20.0
         expected_high = 10.0 if args.variant == "twohot_10" else 20.0
@@ -249,13 +317,13 @@ def main():
         max_hyper_weight_norm_error=maximum_norm_error,
         native_task_source_sha256=hashlib.sha256((root / "isaacgymenvs/tasks/simtoolreal/env.py").read_bytes()).hexdigest(),
     )
-    if args.variant in ("twohot", "twohot_10", "twohot_mixed_reset"):
+    if args.variant in TWOHOT_VARIANTS:
         sats = e.Scalars("twohot/target_saturation_fraction")
         assert sats and max(x.value for x in sats) == 0.0
         report["max_target_saturation_fraction"] = max(x.value for x in sats)
         report["support_low"] = float(critic.codec.support[0])
         report["support_high"] = float(critic.codec.support[-1])
-    if args.variant == "twohot_mixed_reset":
+    if args.variant in MIXED_RESET_VARIANTS:
         buf_sz = e.Scalars("mixed_reset/buffer_size/frame")
         inhand_frac = e.Scalars("mixed_reset/active_inhand_fraction/frame")
         assert buf_sz and all(torch.isfinite(torch.tensor(x.value)) for x in buf_sz)
