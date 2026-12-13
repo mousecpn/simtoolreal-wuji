@@ -18,6 +18,7 @@ MIXED_RESET_VARIANTS = {
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
     "mlp_fasttd3_v3",
+    "mlp_fasttd3_mixed_reset",
 }
 RELAXED_PPO_VARIANTS = {
     "mlp_relaxed_ppo",
@@ -31,6 +32,13 @@ HORIZON_GAMMA_VARIANTS = {
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
 }
+FASTTD3_VARIANTS = {
+    "mlp_fasttd3",
+    "mlp_fasttd3_v3",
+    "mlp_fasttd3_mixed_reset",
+    "mlp_fasttd3_gamma995",
+    "mlp_fasttd3_utd",
+}
 
 VARIANTS = [
     "simbav2",
@@ -43,6 +51,9 @@ VARIANTS = [
     "mlp_horizon_gamma",
     "mlp_fasttd3",
     "mlp_fasttd3_v3",
+    "mlp_fasttd3_mixed_reset",
+    "mlp_fasttd3_gamma995",
+    "mlp_fasttd3_utd",
     "mlp_cpo",
     "mlp_relaxed_horizon",
     "twohot_mixed_reset_relaxed",
@@ -129,15 +140,12 @@ def main() -> None:
         ]
     elif args.variant == "mlp_reset_dropped":
         common += ["task.env.resetWhenDropped=True"]
-    elif args.variant in ("mlp_fasttd3", "mlp_flashsac"):
+    elif args.variant == "mlp_flashsac" or args.variant in FASTTD3_VARIANTS:
         common += ["task.env.numEnvs=4096"]
-    elif args.variant == "mlp_fasttd3_v3":
-        common += [
-            "task.env.numEnvs=4096",
-            "++fasttd3.gamma=0.995",
-            "++fasttd3.batch_size=16384",
-            "++fasttd3.num_updates=32",
-        ]
+        if args.variant in ("mlp_fasttd3_v3", "mlp_fasttd3_gamma995"):
+            common += ["++fasttd3.gamma=0.995"]
+        if args.variant in ("mlp_fasttd3_v3", "mlp_fasttd3_utd"):
+            common += ["++fasttd3.batch_size=16384", "++fasttd3.num_updates=32"]
     elif args.variant == "mlp_cpo":
         common += [
             "+train.params.config.cpo_lambda_awac=0.2",
@@ -181,6 +189,15 @@ def main() -> None:
         elif args.variant == "mlp_fasttd3_v3":
             algo_name = "FastTD3 v3 (mixed_reset, gamma=0.995, batch_size=16384, num_updates=32, symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
             critic_name = "twin symlog two-hot distributional Q [-10,10] (101 bins)"
+        elif args.variant == "mlp_fasttd3_mixed_reset":
+            algo_name = "FastTD3 v2 + mixed_reset (gamma=0.99, batch_size=32768, num_updates=16, symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
+            critic_name = "twin symlog two-hot distributional Q [-10,10] (101 bins)"
+        elif args.variant == "mlp_fasttd3_gamma995":
+            algo_name = "FastTD3 v2 + gamma=0.995 (batch_size=32768, num_updates=16, symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
+            critic_name = "twin symlog two-hot distributional Q [-10,10] (101 bins)"
+        elif args.variant == "mlp_fasttd3_utd":
+            algo_name = "FastTD3 v2 + higher UTD (gamma=0.99, batch_size=16384, num_updates=32, symlog two-hot [-10,10], tau=0.05, warmup=30, pre_tanh_reg=1e-3, n_step=3)"
+            critic_name = "twin symlog two-hot distributional Q [-10,10] (101 bins)"
         elif args.variant == "mlp_flashsac":
             algo_name = "FlashSAC (InvertedRes+BN+RMSNorm, CBVP, unified target_std=0.18, symlog two-hot [-10,10], tau=0.05, n_step=3)"
             critic_name = "twin InvertedRes+BN+RMSNorm symlog two-hot distributional Q [-10,10] (101 bins)"
@@ -215,6 +232,12 @@ def main() -> None:
             meta["mixed_reset"] = dict(prob=0.4, capacity=8192, min_buffer_size=256, min_stable_steps=15)
         if args.variant == "mlp_fasttd3_v3":
             meta["fasttd3"] = dict(gamma=0.995, batch_size=16384, num_updates=32, n_step=3, tau=0.05, warmup=30)
+        elif args.variant == "mlp_fasttd3_mixed_reset":
+            meta["fasttd3"] = dict(gamma=0.99, batch_size=32768, num_updates=16, n_step=3, tau=0.05, warmup=30)
+        elif args.variant == "mlp_fasttd3_gamma995":
+            meta["fasttd3"] = dict(gamma=0.995, batch_size=32768, num_updates=16, n_step=3, tau=0.05, warmup=30)
+        elif args.variant == "mlp_fasttd3_utd":
+            meta["fasttd3"] = dict(gamma=0.99, batch_size=16384, num_updates=32, n_step=3, tau=0.05, warmup=30)
         elif args.variant == "mlp_cpo":
             meta["cpo"] = dict(
                 lambda_awac=0.2,
@@ -228,7 +251,7 @@ def main() -> None:
             )
         (out / "variant.json").write_text(json.dumps(meta, indent=2) + "\n")
 
-        if args.variant in ("mlp_fasttd3", "mlp_fasttd3_v3"):
+        if args.variant in FASTTD3_VARIANTS:
             from .fasttd3 import run_fasttd3
 
             train_dir = cfg.train.params.config.get("train_dir", str(out / "runs"))

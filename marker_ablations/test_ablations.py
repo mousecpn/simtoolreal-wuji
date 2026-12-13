@@ -11,6 +11,7 @@ from .cpo import CPOAgent, CPOCentralValue, actor_loss_cpo
 from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
 from .flashsac import FlashSACActor, FlashSACCritic, InvertedResidualBlock, RMSNorm
 from .train import (
+    FASTTD3_VARIANTS,
     HORIZON_GAMMA_VARIANTS,
     MIXED_RESET_VARIANTS,
     RELAXED_PPO_VARIANTS,
@@ -558,5 +559,16 @@ class Tests(unittest.TestCase):
         self.assertNotIn("mlp_fasttd3_v3", TWOHOT_VARIANTS)
         self.assertNotIn("mlp_fasttd3_v3", RELAXED_PPO_VARIANTS)
         self.assertNotIn("mlp_fasttd3_v3", HORIZON_GAMMA_VARIANTS)
+
+    def test_fasttd3_separate_variant_sets(self):
+        for v in ("mlp_fasttd3_mixed_reset", "mlp_fasttd3_gamma995", "mlp_fasttd3_utd"):
+            self.assertIn(v, VARIANTS)
+            self.assertIn(v, FASTTD3_VARIANTS)
+            self.assertNotIn(v, TWOHOT_VARIANTS)
+            self.assertNotIn(v, RELAXED_PPO_VARIANTS)
+            self.assertNotIn(v, HORIZON_GAMMA_VARIANTS)
+        self.assertIn("mlp_fasttd3_mixed_reset", MIXED_RESET_VARIANTS)
+        self.assertNotIn("mlp_fasttd3_gamma995", MIXED_RESET_VARIANTS)
+        self.assertNotIn("mlp_fasttd3_utd", MIXED_RESET_VARIANTS)
 
 if __name__=='__main__':unittest.main()

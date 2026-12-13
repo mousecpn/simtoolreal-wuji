@@ -617,7 +617,7 @@ def run_fasttd3(cfg, out_dir: Path, train_dir: str) -> None:
                 for k, v in mr_extras.items():
                     writer.add_scalar(f"mixed_reset/{k}/frame", float(v), total_frames)
 
-            tag = "[FastTD3-v3]" if exp_name == "0_marker_mlp_fasttd3_v3" else "[FastTD3-v2]"
+            tag = "[FastTD3-v2]" if exp_name == "0_marker_mlp_fasttd3" else f"[{exp_name}]"
             if max_epochs <= 10 or epoch % 50 == 0 or epoch == max_epochs:
                 print(
                     f"{tag} ep={epoch}/{max_epochs} frames={total_frames} ret={mean_ret:.2f} "
