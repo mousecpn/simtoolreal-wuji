@@ -12,6 +12,7 @@ from .train import (
     RELAXED_PPO_VARIANTS,
     HORIZON_GAMMA_VARIANTS,
     FASTTD3_VARIANTS,
+    WORLD_MODEL_VARIANTS,
 )
 
 
@@ -356,6 +357,37 @@ def main():
         assert any(x.value > 0.0 for x in e.Scalars("cpo/awac_loss")), "Expected positive cpo/awac_loss"
         report["cpo_metrics_last"] = cpo_summary
 
+    if args.variant in WORLD_MODEL_VARIANTS:
+        wm_ckpts = list(run.rglob("wm_epoch_00002.pt"))
+        assert wm_ckpts, "World model epoch-2 checkpoint missing"
+        wmc = torch.load(wm_ckpts[0], map_location="cpu")
+        assert wmc["epoch"] >= 2 and wmc["optimizer"]["state"]
+        assert all(torch.isfinite(val).all() for val in wmc["model"].values() if torch.is_tensor(val))
+        wm_tags = [
+            "wm/fk_gt_max_err_mm",
+            "wm/rew_recon_gt_mae",
+            "wm/train_loss",
+            "wm/val_1step_loss",
+            "wm/err1_p_obj_mm",
+            "wm/err1_r_obj_deg",
+            "wm/err1_q_rad",
+            "wm/err1_ft_mm",
+            "wm/err1_rew_mae",
+            "wm/rollout_h4_p_obj_mm",
+            "wm/rollout_h8_p_obj_mm",
+            "wm/rollout_h16_p_obj_mm",
+            "wm/rollout_h4_cum_rew_mae",
+        ]
+        wm_summary = {}
+        for tag in wm_tags:
+            vals = e.Scalars(tag)
+            assert vals and all(torch.isfinite(torch.tensor(x.value)) for x in vals), f"Invalid WM tag {tag}"
+            wm_summary[tag] = vals[-1].value
+        assert wm_summary["wm/fk_gt_max_err_mm"] < 0.2, f"FK error too large: {wm_summary['wm/fk_gt_max_err_mm']} mm"
+        assert wm_summary["wm/rew_recon_gt_mae"] < 1e-2, f"Reward recon GT error too large: {wm_summary['wm/rew_recon_gt_mae']}"
+        assert any(x.value > 0.0 for x in e.Scalars("wm/train_loss")), "Expected positive wm/train_loss"
+        report["world_model_checkpoint"] = str(wm_ckpts[0])
+        report["world_model_metrics_last"] = wm_summary
     (run / "ablation_validation.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

@@ -10,9 +10,18 @@ from .agents import AblationAgent
 from .cpo import CPOAgent, CPOCentralValue, actor_loss_cpo
 from .mixed_reset import LiftedStateRingBuffer, SimToolRealMixedReset
 from .flashsac import FlashSACActor, FlashSACCritic, InvertedResidualBlock, RMSNorm
+from pathlib import Path
+from .kinematics import (
+    LeftSharpaKukaFK,
+    quat_xyzw_to_rotmat,
+    rotmat_geodesic_deg,
+    rotvec_to_rotmat,
+)
+from .world_model import PhysicsWorldModel, reconstruct_step_reward
 from .train import (
     FASTTD3_VARIANTS,
     HORIZON_GAMMA_VARIANTS,
+    WORLD_MODEL_VARIANTS,
     MIXED_RESET_VARIANTS,
     RELAXED_PPO_VARIANTS,
     TWOHOT_VARIANTS,
@@ -570,5 +579,96 @@ class Tests(unittest.TestCase):
         self.assertIn("mlp_fasttd3_mixed_reset", MIXED_RESET_VARIANTS)
         self.assertNotIn("mlp_fasttd3_gamma995", MIXED_RESET_VARIANTS)
         self.assertNotIn("mlp_fasttd3_utd", MIXED_RESET_VARIANTS)
+
+    def test_so3_fk_world_model_and_reward_reconstruction(self):
+        torch.manual_seed(7)
+        q_xyzw = torch.tensor([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.70710678, 0.70710678]])
+        R = quat_xyzw_to_rotmat(q_xyzw)
+        self.assertEqual(R.shape, (2, 3, 3))
+        torch.testing.assert_close(R @ R.transpose(-1, -2), torch.eye(3).expand(2, 3, 3), atol=1e-5, rtol=1e-5)
+        ang = rotmat_geodesic_deg(R[0], R[1])
+        self.assertAlmostEqual(float(ang), 90.0, places=3)
+
+        rv = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 3.14159265 / 2.0]])
+        R_rv = rotvec_to_rotmat(rv)
+        torch.testing.assert_close(R_rv[0], torch.eye(3), atol=1e-6, rtol=1e-6)
+        self.assertAlmostEqual(float(rotmat_geodesic_deg(R_rv[1], R[1])), 0.0, places=3)
+
+        root = Path(__file__).resolve().parents[1]
+        urdf = root / "assets/urdf/kuka_sharpa_description/iiwa14_left_sharpa_adjusted_restricted.urdf"
+        import xml.etree.ElementTree as ET
+        dof_names = [j.attrib["name"] for j in ET.parse(urdf).getroot().findall("joint") if j.attrib["type"] != "fixed"]
+        self.assertEqual(len(dof_names), 29)
+        ft_links = ["left_index_DP", "left_middle_DP", "left_ring_DP", "left_thumb_DP", "left_pinky_DP"]
+        fk = LeftSharpaKukaFK(urdf, dof_names, ft_links, [[0.02, 0.002, 0.0]] * 5)
+
+        q = torch.zeros((4, 29), requires_grad=True)
+        ft = fk(q)
+        self.assertEqual(ft.shape, (4, 5, 3))
+        self.assertTrue(torch.isfinite(ft).all())
+        ft.sum().backward()
+        self.assertTrue(torch.isfinite(q.grad).all())
+
+        wm = PhysicsWorldModel(fk=fk, hidden_dim=64, num_blocks=2)
+        st = {
+            "q": torch.zeros(4, 29),
+            "q_dot": torch.zeros(4, 29),
+            "p_obj": torch.tensor([[0.0, 0.0, 0.70]] * 4),
+            "r_obj": torch.eye(3).expand(4, 3, 3).clone(),
+            "v_obj": torch.zeros(4, 3),
+            "w_obj": torch.zeros(4, 3),
+        }
+        q_min = torch.full((29,), -3.0)
+        q_max = torch.full((29,), 3.0)
+        nxt, deltas, dlog = wm.step_state(
+            st, torch.zeros(4, 29), torch.ones(4, 3), torch.full((4,), 0.38), q_min, q_max
+        )
+        # Zero-initialized residual head -> exact identity dynamics on step 0
+        torch.testing.assert_close(nxt["p_obj"], st["p_obj"], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(nxt["q"], st["q"], atol=1e-6, rtol=1e-6)
+        self.assertEqual(dlog.shape, (4,))
+
+        hist = {
+            "lifted_object": torch.zeros(4, dtype=torch.bool),
+            "closest_ft": torch.full((4, 5), -1.0),
+            "closest_kpt": torch.full((4,), -1.0),
+            "near_goal_steps": torch.zeros(4, dtype=torch.long),
+            "success_tolerance": torch.full((4,), 0.075),
+        }
+        scales = {
+            "distance_delta_rew_scale": 50.0,
+            "lifting_rew_scale": 3.0,
+            "lifting_bonus": 300.0,
+            "lifting_bonus_threshold": 0.15,
+            "keypoint_rew_scale": 100.0,
+            "kuka_actions_penalty_scale": 0.001,
+            "hand_actions_penalty_scale": 0.001,
+            "object_lin_vel_penalty_scale": 0.0,
+            "object_ang_vel_penalty_scale": 0.0,
+            "reach_goal_bonus": 1000.0,
+            "success_steps": 10.0,
+            "keypoint_scale": 1.5,
+            "finger_rew_coeffs": torch.ones(5),
+        }
+        rew, next_hist = reconstruct_step_reward(
+            nxt["q_dot"],
+            torch.tensor([[0.0, 0.0, 0.85]] * 4),
+            nxt["r_obj"],
+            nxt["v_obj"],
+            nxt["w_obj"],
+            nxt["ft_pos"],
+            hist,
+            torch.tensor([[0.0, 0.0, 0.85]] * 4),
+            torch.eye(3).expand(4, 3, 3),
+            torch.full((4,), 0.63),
+            torch.zeros(4, 4, 3),
+            scales,
+        )
+        self.assertTrue(bool(next_hist["lifted_object"].all()))
+        self.assertGreater(float(rew.min()), 350.0)  # lift_bonus (300) + reach_goal_bonus/10 (100)
+        self.assertIn("mlp_relaxed_horizon_wm", VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_wm", WORLD_MODEL_VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_wm", RELAXED_PPO_VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_wm", HORIZON_GAMMA_VARIANTS)
 
 if __name__=='__main__':unittest.main()

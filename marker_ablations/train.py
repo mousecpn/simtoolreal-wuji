@@ -23,14 +23,19 @@ MIXED_RESET_VARIANTS = {
 RELAXED_PPO_VARIANTS = {
     "mlp_relaxed_ppo",
     "mlp_relaxed_horizon",
+    "mlp_relaxed_horizon_wm",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_relaxed_horizon",
 }
 HORIZON_GAMMA_VARIANTS = {
     "mlp_horizon_gamma",
     "mlp_relaxed_horizon",
+    "mlp_relaxed_horizon_wm",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
+}
+WORLD_MODEL_VARIANTS = {
+    "mlp_relaxed_horizon_wm",
 }
 FASTTD3_VARIANTS = {
     "mlp_fasttd3",
@@ -56,6 +61,7 @@ VARIANTS = [
     "mlp_fasttd3_utd",
     "mlp_cpo",
     "mlp_relaxed_horizon",
+    "mlp_relaxed_horizon_wm",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
@@ -79,12 +85,21 @@ def setup(variant: str) -> None:
         from .mixed_reset import SimToolRealMixedReset
 
         isaacgymenvs.tasks.isaacgym_task_map["SimToolReal"] = SimToolRealMixedReset
-    if variant in ({"simbav2", "mlp_cpo"} | TWOHOT_VARIANTS):
+    elif variant in WORLD_MODEL_VARIANTS:
+        import isaacgymenvs.tasks
+        from .world_model import SimToolRealWorldModelEnv
+
+        isaacgymenvs.tasks.isaacgym_task_map["SimToolReal"] = SimToolRealWorldModelEnv
+    if variant in ({"simbav2", "mlp_cpo"} | TWOHOT_VARIANTS | WORLD_MODEL_VARIANTS):
         native_runner = torch_runner.Runner
         if variant == "mlp_cpo":
             from .cpo import CPOAgent
 
             agent_cls = CPOAgent
+        elif variant in WORLD_MODEL_VARIANTS:
+            from .world_model import get_world_model_agent_cls
+
+            agent_cls = get_world_model_agent_cls()
         else:
             agent_cls = AblationAgent
 
@@ -220,7 +235,11 @@ def main() -> None:
             native_task=(
                 "marker_ablations.mixed_reset.SimToolRealMixedReset"
                 if args.variant in MIXED_RESET_VARIANTS
-                else "isaacgymenvs.tasks.simtoolreal.env.SimToolReal"
+                else (
+                    "marker_ablations.world_model.SimToolRealWorldModelEnv"
+                    if args.variant in WORLD_MODEL_VARIANTS
+                    else "isaacgymenvs.tasks.simtoolreal.env.SimToolReal"
+                )
             ),
             algo=algo_name,
             critic=critic_name,
@@ -230,6 +249,14 @@ def main() -> None:
         )
         if args.variant in MIXED_RESET_VARIANTS:
             meta["mixed_reset"] = dict(prob=0.4, capacity=8192, min_buffer_size=256, min_stable_steps=15)
+        elif args.variant in WORLD_MODEL_VARIANTS:
+            meta["world_model"] = dict(
+                passive_no_bptt=True,
+                explicit_state="q(29)+qdot(29)+p_obj(3)+R_obj(rotvec3)+v_obj(3)+w_obj(3)+done(1)",
+                fk="LeftSharpaKukaFK",
+                rollout_horizons=[4, 8, 16, 32],
+                val_fraction="1/8",
+            )
         if args.variant == "mlp_fasttd3_v3":
             meta["fasttd3"] = dict(gamma=0.995, batch_size=16384, num_updates=32, n_step=3, tau=0.05, warmup=30)
         elif args.variant == "mlp_fasttd3_mixed_reset":
