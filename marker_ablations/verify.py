@@ -83,8 +83,9 @@ def main():
         num_blocks = actual["task"]["env"]["numEnvs"] // actual["train"]["params"]["config"]["expl_coef_block_size"]
         assert num_blocks == 4, f"Expected 4 SAPG blocks for mlp_envs8192, got {num_blocks}"
     elif args.variant in BPTT_VARIANTS:
+        expected_h = 1 if args.variant.endswith("_h1") else (2 if args.variant.endswith("_h2") else 4)
         assert ac["config"].pop("wm_bptt_enabled") is True
-        assert int(ac["config"].pop("wm_bptt_horizon")) == 4
+        assert int(ac["config"].pop("wm_bptt_horizon")) == expected_h
         assert int(ac["config"].pop("wm_bptt_steps_per_epoch")) == 2
         assert abs(float(ac["config"].pop("wm_bptt_lr")) - 1e-4) < 1e-12
         assert abs(float(ac["config"].pop("wm_bptt_kl_coef")) - 0.5) < 1e-12

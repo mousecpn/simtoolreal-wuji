@@ -371,7 +371,8 @@ def reconstruct_surrogate_reward(
     closest_kpt_next = torch.minimum(closest_kpt_init, kpts_max_dist)
 
     keypoint_tol = history["success_tolerance"] * cfg_scales["keypoint_scale"]
-    reach_prob = torch.sigmoid((keypoint_tol - kpts_max_dist) / 0.015)
+    reach_temp = torch.clamp(0.25 * keypoint_tol, min=0.003, max=0.015)
+    reach_prob = torch.sigmoid((keypoint_tol - kpts_max_dist) / reach_temp)
     bonus_rew = reach_prob * (cfg_scales["reach_goal_bonus"] / cfg_scales["success_steps"])
 
     obj_lin_pen = -torch.sum(v_obj_next.square(), dim=-1) * cfg_scales["object_lin_vel_penalty_scale"]
@@ -724,6 +725,7 @@ class WorldModelTrainer:
         self.bptt_warmup_epochs = int(bcfg.get("warmup_epochs", 100))
         self.bptt_max_wm_val_loss = float(bcfg.get("max_wm_val_loss", 3.0))
         self.bptt_gamma = float(bcfg.get("gamma", 0.995))
+        self.bptt_reward_scale = float(bcfg.get("reward_scale", 0.01))
         self._bptt_opt: Optional[torch.optim.Optimizer] = None
 
         root = Path(__file__).resolve().parents[1]
@@ -1382,7 +1384,7 @@ class WorldModelTrainer:
                         kpt_offsets_fixed=kpt_fixed,
                         cfg_scales=scales_b,
                     )
-                    imag_return = imag_return + discount * alive_prob * r_k
+                    imag_return = imag_return + discount * alive_prob * (r_k * self.bptt_reward_scale)
                     alive_prob = alive_prob * (1.0 - torch.sigmoid(dlog_k))
                     discount *= self.bptt_gamma
 
@@ -1433,7 +1435,7 @@ class WorldModelTrainer:
                 )
                 v_H = _diff_critic_value(cv_model, states_H).squeeze(-1)
                 total_return = imag_return + discount * alive_prob * v_H
-                ret_scale = max(float(total_return.detach().std().item()), 1.0)
+                ret_scale = max(float(total_return.detach().std().item()), 1e-2)
                 loss = -total_return.mean() / ret_scale + self.bptt_kl_coef * kl_0
 
                 self._bptt_opt.zero_grad(set_to_none=True)
@@ -1469,6 +1471,11 @@ def get_world_model_agent_cls():
             res = super().train_epoch()
             if not hasattr(self, "wm_trainer"):
                 env = getattr(self.vec_env, "env", self.vec_env)
+                rs = self.config.get("reward_shaper", None)
+                if isinstance(rs, dict):
+                    rew_scale = float(rs.get("scale_value", 0.01))
+                else:
+                    rew_scale = float(getattr(rs, "scale_value", 0.01) if rs is not None else 0.01)
                 bptt_cfg = {
                     "enabled": bool(self.config.get("wm_bptt_enabled", False)),
                     "horizon": int(self.config.get("wm_bptt_horizon", 4)),
@@ -1480,6 +1487,7 @@ def get_world_model_agent_cls():
                     "warmup_epochs": int(self.config.get("wm_bptt_warmup_epochs", 100)),
                     "max_wm_val_loss": float(self.config.get("wm_bptt_max_wm_val_loss", 3.0)),
                     "gamma": float(self.config.get("gamma", 0.995)),
+                    "reward_scale": rew_scale,
                     "seed": int(self.config.get("seed", env.cfg.get("seed", 42) if isinstance(getattr(env, "cfg", None), dict) else 42)),
                 }
                 self.wm_trainer = WorldModelTrainer(

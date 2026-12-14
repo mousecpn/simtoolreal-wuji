@@ -27,6 +27,9 @@ RELAXED_PPO_VARIANTS = {
     "mlp_relaxed_horizon",
     "mlp_relaxed_horizon_wm",
     "mlp_relaxed_horizon_bptt",
+    "mlp_relaxed_horizon_bptt_h1",
+    "mlp_relaxed_horizon_bptt_h2",
+    "mlp_relaxed_horizon_bptt_h4",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_relaxed_horizon",
     "twohot_mixed_reset_relaxed_horizon_cpo",
@@ -36,6 +39,9 @@ HORIZON_GAMMA_VARIANTS = {
     "mlp_relaxed_horizon",
     "mlp_relaxed_horizon_wm",
     "mlp_relaxed_horizon_bptt",
+    "mlp_relaxed_horizon_bptt_h1",
+    "mlp_relaxed_horizon_bptt_h2",
+    "mlp_relaxed_horizon_bptt_h4",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
     "twohot_mixed_reset_relaxed_horizon_cpo",
@@ -46,10 +52,16 @@ CPO_VARIANTS = {
 }
 BPTT_VARIANTS = {
     "mlp_relaxed_horizon_bptt",
+    "mlp_relaxed_horizon_bptt_h1",
+    "mlp_relaxed_horizon_bptt_h2",
+    "mlp_relaxed_horizon_bptt_h4",
 }
 WORLD_MODEL_VARIANTS = {
     "mlp_relaxed_horizon_wm",
     "mlp_relaxed_horizon_bptt",
+    "mlp_relaxed_horizon_bptt_h1",
+    "mlp_relaxed_horizon_bptt_h2",
+    "mlp_relaxed_horizon_bptt_h4",
 }
 FASTTD3_VARIANTS = {
     "mlp_fasttd3",
@@ -77,6 +89,9 @@ VARIANTS = [
     "mlp_relaxed_horizon",
     "mlp_relaxed_horizon_wm",
     "mlp_relaxed_horizon_bptt",
+    "mlp_relaxed_horizon_bptt_h1",
+    "mlp_relaxed_horizon_bptt_h2",
+    "mlp_relaxed_horizon_bptt_h4",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
@@ -178,9 +193,10 @@ def main() -> None:
         if args.variant in ("mlp_fasttd3_v3", "mlp_fasttd3_utd"):
             common += ["++fasttd3.batch_size=16384", "++fasttd3.num_updates=32"]
     elif args.variant in BPTT_VARIANTS:
+        bptt_h = 1 if args.variant.endswith("_h1") else (2 if args.variant.endswith("_h2") else 4)
         common += [
             "+train.params.config.wm_bptt_enabled=True",
-            "+train.params.config.wm_bptt_horizon=4",
+            f"+train.params.config.wm_bptt_horizon={bptt_h}",
             "+train.params.config.wm_bptt_batch_size=1024",
             "+train.params.config.wm_bptt_steps_per_epoch=2",
             "+train.params.config.wm_bptt_lr=1e-4",
@@ -284,8 +300,9 @@ def main() -> None:
                 val_fraction="1/8",
             )
             if args.variant in BPTT_VARIANTS:
+                bptt_h = 1 if args.variant.endswith("_h1") else (2 if args.variant.endswith("_h2") else 4)
                 meta["world_model"]["bptt"] = dict(
-                    horizon=4,
+                    horizon=bptt_h,
                     batch_size=1024,
                     steps_per_epoch=2,
                     lr=1e-4,
@@ -293,6 +310,7 @@ def main() -> None:
                     grad_clip=0.5,
                     warmup_epochs=100,
                     max_wm_val_loss=3.0,
+                    reward_scale=0.01,
                     smooth_surrogate_only_in_imagination=True,
                 )
         if args.variant == "mlp_fasttd3_v3":

@@ -903,6 +903,7 @@ class Tests(unittest.TestCase):
             trainer.bptt_actor_update(agent, win, epoch=2, frame=100, writer=writer)
             self.assertEqual(logged.get("bptt/active"), 1.0)
             self.assertGreater(logged.get("bptt/grad_norm", 0.0), 0.0)
+            self.assertLess(abs(logged.get("bptt/imag_return", 0.0)), 1.0)  # 0.01x reward_scale matches critic units
             for b, a in zip(wm_before, trainer.model.parameters()):
                 torch.testing.assert_close(b, a)
                 self.assertTrue(a.requires_grad)
@@ -911,11 +912,12 @@ class Tests(unittest.TestCase):
                 self.assertTrue(a.requires_grad)
             self.assertTrue(any((b - a).abs().max().item() > 0.0 for b, a in zip(actor_before, agent.model.a2c_network.parameters())))
 
-        self.assertIn("mlp_relaxed_horizon_bptt", VARIANTS)
-        self.assertIn("mlp_relaxed_horizon_bptt", BPTT_VARIANTS)
-        self.assertIn("mlp_relaxed_horizon_bptt", WORLD_MODEL_VARIANTS)
-        self.assertIn("mlp_relaxed_horizon_bptt", RELAXED_PPO_VARIANTS)
-        self.assertIn("mlp_relaxed_horizon_bptt", HORIZON_GAMMA_VARIANTS)
+        for bptt_v in ("mlp_relaxed_horizon_bptt", "mlp_relaxed_horizon_bptt_h1", "mlp_relaxed_horizon_bptt_h2", "mlp_relaxed_horizon_bptt_h4"):
+            self.assertIn(bptt_v, VARIANTS)
+            self.assertIn(bptt_v, BPTT_VARIANTS)
+            self.assertIn(bptt_v, WORLD_MODEL_VARIANTS)
+            self.assertIn(bptt_v, RELAXED_PPO_VARIANTS)
+            self.assertIn(bptt_v, HORIZON_GAMMA_VARIANTS)
 
     def test_twohot_cpo_central_value_masks_out_awac_and_variant_sets(self):
         v = "twohot_mixed_reset_relaxed_horizon_cpo"
