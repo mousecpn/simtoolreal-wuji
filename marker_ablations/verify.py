@@ -14,6 +14,7 @@ from .train import (
     FASTTD3_VARIANTS,
     WORLD_MODEL_VARIANTS,
     BPTT_VARIANTS,
+    CPO_VARIANTS,
 )
 
 
@@ -81,7 +82,18 @@ def main():
     elif args.variant == "mlp_envs8192":
         num_blocks = actual["task"]["env"]["numEnvs"] // actual["train"]["params"]["config"]["expl_coef_block_size"]
         assert num_blocks == 4, f"Expected 4 SAPG blocks for mlp_envs8192, got {num_blocks}"
-    elif args.variant == "mlp_cpo":
+    elif args.variant in BPTT_VARIANTS:
+        assert ac["config"].pop("wm_bptt_enabled") is True
+        assert int(ac["config"].pop("wm_bptt_horizon")) == 4
+        assert int(ac["config"].pop("wm_bptt_steps_per_epoch")) == 2
+        assert abs(float(ac["config"].pop("wm_bptt_lr")) - 1e-4) < 1e-12
+        assert abs(float(ac["config"].pop("wm_bptt_kl_coef")) - 0.5) < 1e-12
+        assert abs(float(ac["config"].pop("wm_bptt_grad_clip")) - 0.5) < 1e-12
+        for k in ("wm_bptt_batch_size", "wm_bptt_warmup_epochs", "wm_bptt_max_wm_val_loss"):
+            assert k in ac["config"], f"Missing {k}"
+            ac["config"].pop(k)
+
+    if args.variant in CPO_VARIANTS:
         expected_cpo = dict(
             cpo_lambda_awac=0.2,
             cpo_lambda_ppo=0.0,
@@ -97,16 +109,6 @@ def main():
                 assert got is v, f"Expected {k}={v}, got {got}"
             else:
                 assert abs(float(got) - v) < 1e-12, f"Expected {k}={v}, got {got}"
-    elif args.variant in BPTT_VARIANTS:
-        assert ac["config"].pop("wm_bptt_enabled") is True
-        assert int(ac["config"].pop("wm_bptt_horizon")) == 4
-        assert int(ac["config"].pop("wm_bptt_steps_per_epoch")) == 2
-        assert abs(float(ac["config"].pop("wm_bptt_lr")) - 1e-4) < 1e-12
-        assert abs(float(ac["config"].pop("wm_bptt_kl_coef")) - 0.5) < 1e-12
-        assert abs(float(ac["config"].pop("wm_bptt_grad_clip")) - 0.5) < 1e-12
-        for k in ("wm_bptt_batch_size", "wm_bptt_warmup_epochs", "wm_bptt_max_wm_val_loss"):
-            assert k in ac["config"], f"Missing {k}"
-            ac["config"].pop(k)
 
     if args.variant in RELAXED_PPO_VARIANTS:
         assert ac["config"]["mini_epochs"] == 4
@@ -353,7 +355,7 @@ def main():
         assert inhand_frac and all(torch.isfinite(torch.tensor(x.value)) for x in inhand_frac)
         report["mixed_reset_buffer_size_last"] = buf_sz[-1].value
         report["mixed_reset_inhand_fraction_last"] = inhand_frac[-1].value
-    if args.variant == "mlp_cpo":
+    if args.variant in CPO_VARIANTS:
         cpo_tags = [
             "cpo/awac_loss",
             "cpo/ppo_loss",

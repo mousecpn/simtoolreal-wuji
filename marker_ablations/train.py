@@ -11,12 +11,14 @@ TWOHOT_VARIANTS = {
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
+    "twohot_mixed_reset_relaxed_horizon_cpo",
 }
 MIXED_RESET_VARIANTS = {
     "twohot_mixed_reset",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
+    "twohot_mixed_reset_relaxed_horizon_cpo",
     "mlp_fasttd3_v3",
     "mlp_fasttd3_mixed_reset",
 }
@@ -27,6 +29,7 @@ RELAXED_PPO_VARIANTS = {
     "mlp_relaxed_horizon_bptt",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_relaxed_horizon",
+    "twohot_mixed_reset_relaxed_horizon_cpo",
 }
 HORIZON_GAMMA_VARIANTS = {
     "mlp_horizon_gamma",
@@ -35,6 +38,11 @@ HORIZON_GAMMA_VARIANTS = {
     "mlp_relaxed_horizon_bptt",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
+    "twohot_mixed_reset_relaxed_horizon_cpo",
+}
+CPO_VARIANTS = {
+    "mlp_cpo",
+    "twohot_mixed_reset_relaxed_horizon_cpo",
 }
 BPTT_VARIANTS = {
     "mlp_relaxed_horizon_bptt",
@@ -72,6 +80,7 @@ VARIANTS = [
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
+    "twohot_mixed_reset_relaxed_horizon_cpo",
     "mlp_flashsac",
 ]
 
@@ -97,9 +106,9 @@ def setup(variant: str) -> None:
         from .world_model import SimToolRealWorldModelEnv
 
         isaacgymenvs.tasks.isaacgym_task_map["SimToolReal"] = SimToolRealWorldModelEnv
-    if variant in ({"simbav2", "mlp_cpo"} | TWOHOT_VARIANTS | WORLD_MODEL_VARIANTS):
+    if variant in ({"simbav2"} | CPO_VARIANTS | TWOHOT_VARIANTS | WORLD_MODEL_VARIANTS):
         native_runner = torch_runner.Runner
-        if variant == "mlp_cpo":
+        if variant in CPO_VARIANTS:
             from .cpo import CPOAgent
 
             agent_cls = CPOAgent
@@ -168,16 +177,6 @@ def main() -> None:
             common += ["++fasttd3.gamma=0.995"]
         if args.variant in ("mlp_fasttd3_v3", "mlp_fasttd3_utd"):
             common += ["++fasttd3.batch_size=16384", "++fasttd3.num_updates=32"]
-    elif args.variant == "mlp_cpo":
-        common += [
-            "+train.params.config.cpo_lambda_awac=0.2",
-            "+train.params.config.cpo_lambda_ppo=0.0",
-            "+train.params.config.cpo_awac_max=100.0",
-            "+train.params.config.cpo_awac_alpha=1.0",
-            "+train.params.config.cpo_awac_beta=0.001",
-            "+train.params.config.cpo_awac_gamma=1.0",
-            "+train.params.config.cpo_enable_w=False",
-        ]
     elif args.variant in BPTT_VARIANTS:
         common += [
             "+train.params.config.wm_bptt_enabled=True",
@@ -189,6 +188,17 @@ def main() -> None:
             "+train.params.config.wm_bptt_grad_clip=0.5",
             "+train.params.config.wm_bptt_warmup_epochs=100",
             "+train.params.config.wm_bptt_max_wm_val_loss=3.0",
+        ]
+
+    if args.variant in CPO_VARIANTS:
+        common += [
+            "+train.params.config.cpo_lambda_awac=0.2",
+            "+train.params.config.cpo_lambda_ppo=0.0",
+            "+train.params.config.cpo_awac_max=100.0",
+            "+train.params.config.cpo_awac_alpha=1.0",
+            "+train.params.config.cpo_awac_beta=0.001",
+            "+train.params.config.cpo_awac_gamma=1.0",
+            "+train.params.config.cpo_enable_w=False",
         ]
 
     if args.variant in RELAXED_PPO_VARIANTS:
@@ -235,11 +245,8 @@ def main() -> None:
         elif args.variant == "mlp_flashsac":
             algo_name = "FlashSAC (InvertedRes+BN+RMSNorm, CBVP, unified target_std=0.18, symlog two-hot [-10,10], tau=0.05, n_step=3)"
             critic_name = "twin InvertedRes+BN+RMSNorm symlog two-hot distributional Q [-10,10] (101 bins)"
-        elif args.variant == "mlp_cpo":
-            algo_name = "CPO (Coupled Policy Optimization)"
-            critic_name = "scalar native loss"
         else:
-            algo_name = "SAPG (native rl_games)"
+            algo_name = "CPO (Coupled Policy Optimization)" if args.variant in CPO_VARIANTS else "SAPG (native rl_games)"
             if args.variant == "twohot_10":
                 critic_name = "symlog two-hot cross-entropy, 255 bins [-10,10]"
             elif args.variant in TWOHOT_VARIANTS:
@@ -296,7 +303,7 @@ def main() -> None:
             meta["fasttd3"] = dict(gamma=0.995, batch_size=32768, num_updates=16, n_step=3, tau=0.05, warmup=30)
         elif args.variant == "mlp_fasttd3_utd":
             meta["fasttd3"] = dict(gamma=0.99, batch_size=16384, num_updates=32, n_step=3, tau=0.05, warmup=30)
-        elif args.variant == "mlp_cpo":
+        if args.variant in CPO_VARIANTS:
             meta["cpo"] = dict(
                 lambda_awac=0.2,
                 lambda_ppo=0.0,

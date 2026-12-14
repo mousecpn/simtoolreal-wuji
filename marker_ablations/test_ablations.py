@@ -29,6 +29,7 @@ from .world_model import (
 )
 from .train import (
     BPTT_VARIANTS,
+    CPO_VARIANTS,
     FASTTD3_VARIANTS,
     HORIZON_GAMMA_VARIANTS,
     WORLD_MODEL_VARIANTS,
@@ -915,5 +916,48 @@ class Tests(unittest.TestCase):
         self.assertIn("mlp_relaxed_horizon_bptt", WORLD_MODEL_VARIANTS)
         self.assertIn("mlp_relaxed_horizon_bptt", RELAXED_PPO_VARIANTS)
         self.assertIn("mlp_relaxed_horizon_bptt", HORIZON_GAMMA_VARIANTS)
+
+    def test_twohot_cpo_central_value_masks_out_awac_and_variant_sets(self):
+        v = "twohot_mixed_reset_relaxed_horizon_cpo"
+        for grp in (VARIANTS, TWOHOT_VARIANTS, MIXED_RESET_VARIANTS, RELAXED_PPO_VARIANTS, HORIZON_GAMMA_VARIANTS, CPO_VARIANTS):
+            self.assertIn(v, grp)
+        self.assertNotIn(v, WORLD_MODEL_VARIANTS)
+        self.assertNotIn(v, BPTT_VARIANTS)
+
+        class DummyTwoHotModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.net = nn.Linear(4, 255)
+                self.codec = TwoHot()
+
+            def forward(self, d):
+                logits = self.net(d["obs"])
+                return dict(logits=logits, values=self.codec.decode(logits), rnn_states=None)
+
+        torch.manual_seed(0)
+        m1 = DummyTwoHotModel()
+        m2 = copy.deepcopy(m1)
+        for m, bad_ret in ((m1, 1e4), (m2, -1e4)):
+            cv = object.__new__(CPOCentralValue)
+            nn.Module.__init__(cv)
+            cv.multi_gpu = False
+            cv.seq_length = 1
+            cv.truncate_grads = False
+            cv.model = m
+            cv.optimizer = torch.optim.SGD(m.parameters(), lr=0.1)
+            cv._preproc_obs = lambda x: x
+            batch = {
+                "obs": torch.ones(4, 4),
+                "old_values": torch.zeros(4, 1),
+                "returns": torch.zeros(4, 1),
+                "raw_returns": torch.tensor([[1.5], [2.5], [bad_ret], [bad_ret]]),
+                "actions": torch.zeros(4, 2),
+                "dones": torch.zeros(4),
+                "critic_mask": torch.tensor([True, True, False, False]),
+            }
+            loss = cv.calc_gradients(batch)
+            self.assertTrue(torch.isfinite(loss))
+        torch.testing.assert_close(m1.net.weight, m2.net.weight)
+        torch.testing.assert_close(m1.net.bias, m2.net.bias)
 
 if __name__=='__main__':unittest.main()

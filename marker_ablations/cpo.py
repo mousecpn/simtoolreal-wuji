@@ -132,6 +132,10 @@ class CPOCentralValue(central_value.CentralValueTrain):
         assert getattr(self, "pending_critic_mask", None) is not None
         batch = dict(batch, critic_mask=self.pending_critic_mask)
         self.pending_critic_mask = None
+        if hasattr(self.model, "codec"):
+            assert getattr(self, "pending_raw_returns", None) is not None
+            batch["raw_returns"] = self.pending_raw_returns
+            self.pending_raw_returns = None
         super().update_dataset(batch)
 
     def calc_gradients(self, batch):
@@ -150,16 +154,22 @@ class CPOCentralValue(central_value.CentralValueTrain):
             "seq_length": self.seq_length,
             "dones": dones_batch,
         }
-        res_dict = self.model(batch_dict)
-        values = res_dict["values"]
-        loss = common_losses.critic_loss(
-            self.model,
-            value_preds_batch,
-            values,
-            self.e_clip,
-            returns_batch,
-            self.clip_value,
-        )
+        if hasattr(self.model, "codec"):
+            res_dict = self.model(dict(obs=obs_batch, is_train=True))
+            loss = self.model.codec.loss(res_dict["logits"], batch["raw_returns"])
+            if loss.ndim == 1:
+                loss = loss.unsqueeze(1)
+        else:
+            res_dict = self.model(batch_dict)
+            values = res_dict["values"]
+            loss = common_losses.critic_loss(
+                self.model,
+                value_preds_batch,
+                values,
+                self.e_clip,
+                returns_batch,
+                self.clip_value,
+            )
         loss = loss * critic_mask.to(loss.dtype)
         losses, _ = torch_ext.apply_masks([loss], rnn_masks_batch)
         loss = losses[0]
@@ -170,6 +180,22 @@ class CPOCentralValue(central_value.CentralValueTrain):
             nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
         self.optimizer.step()
         return loss
+
+    def train_net(self):
+        if hasattr(self.model, "codec") and self.writter is not None:
+            from .twohot import symlog
+
+            raw = self.dataset.values_dict["raw_returns"]
+            mask = self.dataset.values_dict.get("critic_mask")
+            if mask is not None and mask.any():
+                raw = raw[mask]
+            support = self.model.codec.support
+            low, high = float(support[0]), float(support[-1])
+            z = symlog(raw)
+            rate = ((z < low) | (z > high)).float().mean()
+            self.writter.add_scalar("twohot/target_saturation_fraction", float(rate), self.frame)
+            self.writter.add_scalar("twohot/absolute_raw_return_max", float(raw.abs().max()), self.frame)
+        return super().train_net()
 
 
 class CPOAgent(a2c_continuous.A2CAgent):
@@ -382,6 +408,8 @@ class CPOAgent(a2c_continuous.A2CAgent):
         return new_batch_dict
 
     def prepare_dataset(self, batch_dict, train_value_mean_std=True):
+        if hasattr(self.central_value_net.model, "codec"):
+            self.central_value_net.pending_raw_returns = batch_dict["returns"].detach().clone()
         critic_mask = (
             batch_dict["leader_online_mask"]
             | batch_dict["follower_online_mask"]

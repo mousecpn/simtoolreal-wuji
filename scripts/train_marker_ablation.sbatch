@@ -16,7 +16,7 @@ runtime=/home/ps2338/.conda/envs/dexanytwist
 python_bin=/home/ps2338/simtoolreal-gym-marker/.venv/bin/python
 variant="${1:?variant required}"
 case "$variant" in
-  simbav2|twohot|twohot_10|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_fasttd3_v3|mlp_fasttd3_mixed_reset|mlp_fasttd3_gamma995|mlp_fasttd3_utd|mlp_cpo|mlp_relaxed_horizon|mlp_relaxed_horizon_wm|mlp_relaxed_horizon_bptt|twohot_mixed_reset_relaxed|twohot_mixed_reset_horizon|twohot_mixed_reset_relaxed_horizon|mlp_flashsac) ;;
+  simbav2|twohot|twohot_10|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_fasttd3_v3|mlp_fasttd3_mixed_reset|mlp_fasttd3_gamma995|mlp_fasttd3_utd|mlp_cpo|mlp_relaxed_horizon|mlp_relaxed_horizon_wm|mlp_relaxed_horizon_bptt|twohot_mixed_reset_relaxed|twohot_mixed_reset_horizon|twohot_mixed_reset_relaxed_horizon|twohot_mixed_reset_relaxed_horizon_cpo|mlp_flashsac) ;;
   *) echo "Unknown variant: $variant" >&2; exit 2 ;;
 esac
 
