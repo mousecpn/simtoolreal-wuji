@@ -1,5 +1,6 @@
 """Explicit physics World Model, deterministic & surrogate reward reconstructors, online evaluator, and H=4 BPTT updater."""
 from pathlib import Path
+import math
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -1467,8 +1468,33 @@ def get_world_model_agent_cls():
     from rl_games.algos_torch import a2c_continuous
 
     class WorldModelAgent(a2c_continuous.A2CAgent):
+        def _snapshot_actor_params(self) -> torch.Tensor:
+            net = getattr(self.model, "a2c_network", self.model)
+            vecs = [p.detach().float().reshape(-1) for p in net.parameters() if p.requires_grad]
+            if not vecs:
+                return torch.zeros(1)
+            return torch.cat(vecs)
+
+        def trancate_gradients_and_step(self):
+            scaler = getattr(self, "scaler", None)
+            grad_scale = float(scaler.get_scale()) if (scaler is not None and scaler.is_enabled()) else 1.0
+            all_grads = super().trancate_gradients_and_step()
+            if all_grads is not None:
+                gnorm = float(all_grads.detach().float().norm().item()) / max(grad_scale, 1e-12)
+                if math.isfinite(gnorm):
+                    if not hasattr(self, "_ppo_grad_norms") or self._ppo_grad_norms is None:
+                        self._ppo_grad_norms = []
+                    self._ppo_grad_norms.append(gnorm)
+            return all_grads
+
         def train_epoch(self):
+            self._ppo_grad_norms = []
+            theta_before = self._snapshot_actor_params()
             res = super().train_epoch()
+            theta_after_ppo = self._snapshot_actor_params()
+            delta_ppo = theta_after_ppo - theta_before
+            ppo_delta_norm = float(delta_ppo.norm().item())
+
             if not hasattr(self, "wm_trainer"):
                 env = getattr(self.vec_env, "env", self.vec_env)
                 rs = self.config.get("reward_shaper", None)
@@ -1498,6 +1524,15 @@ def get_world_model_agent_cls():
                     bptt_cfg=bptt_cfg,
                 )
             frame = int(self.frame + getattr(self, "curr_frames", 0))
+            if self.writer is not None:
+                if self._ppo_grad_norms:
+                    self.writer.add_scalar(
+                        "ppo/grad_norm",
+                        float(sum(self._ppo_grad_norms) / len(self._ppo_grad_norms)),
+                        frame,
+                    )
+                if math.isfinite(ppo_delta_norm):
+                    self.writer.add_scalar("ppo/param_delta_norm", ppo_delta_norm, frame)
             win = self.wm_trainer.update_and_eval(
                 epoch=int(self.epoch_num),
                 max_epochs=int(self.max_epochs),
@@ -1511,6 +1546,19 @@ def get_world_model_agent_cls():
                 frame=frame,
                 writer=self.writer,
             )
+            if self.wm_trainer.bptt_enabled and self.writer is not None:
+                theta_after_bptt = self._snapshot_actor_params()
+                delta_bptt = theta_after_bptt - theta_after_ppo
+                bptt_delta_norm = float(delta_bptt.norm().item())
+                if math.isfinite(bptt_delta_norm) and bptt_delta_norm > 0.0:
+                    self.writer.add_scalar("bptt/param_delta_norm", bptt_delta_norm, frame)
+                    if math.isfinite(ppo_delta_norm) and ppo_delta_norm > 0.0:
+                        cosine = float(torch.dot(delta_ppo, delta_bptt).item() / (ppo_delta_norm * bptt_delta_norm + 1e-12))
+                        ratio = float(bptt_delta_norm / (ppo_delta_norm + 1e-12))
+                        if math.isfinite(cosine):
+                            self.writer.add_scalar("bptt/ppo_update_cosine", cosine, frame)
+                        if math.isfinite(ratio):
+                            self.writer.add_scalar("bptt/delta_ratio_vs_ppo", ratio, frame)
             return res
 
     return WorldModelAgent
