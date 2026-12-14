@@ -1,6 +1,6 @@
 """Differentiable batched SO(3) math and analytical Kuka iiwa14 + Left Sharpa FK."""
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
 import torch
@@ -79,6 +79,45 @@ def rotmat_geodesic_deg(R1: torch.Tensor, R2: torch.Tensor) -> torch.Tensor:
     return torch.atan2(vee.norm(dim=-1), cos2) * (180.0 / 3.141592653589793)
 
 
+def rotmat_to_quat_xyzw(R: torch.Tensor, ref_quat: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Differentiable Shepperd's method converting (..., 3, 3) rotation matrices to xyzw quaternions (..., 4)."""
+    rf = R.float()
+    m00, m01, m02 = rf[..., 0, 0], rf[..., 0, 1], rf[..., 0, 2]
+    m10, m11, m12 = rf[..., 1, 0], rf[..., 1, 1], rf[..., 1, 2]
+    m20, m21, m22 = rf[..., 2, 0], rf[..., 2, 1], rf[..., 2, 2]
+    tr = m00 + m11 + m22
+
+    # Compute all 4 branches with safe clamps before sqrt so inactive branches never produce NaN grads.
+    s0 = 2.0 * torch.sqrt((1.0 + tr).clamp(min=1e-8))
+    q0 = torch.stack([(m21 - m12) / s0, (m02 - m20) / s0, (m10 - m01) / s0, 0.25 * s0], dim=-1)
+
+    s1 = 2.0 * torch.sqrt((1.0 + m00 - m11 - m22).clamp(min=1e-8))
+    q1 = torch.stack([0.25 * s1, (m01 + m10) / s1, (m02 + m20) / s1, (m21 - m12) / s1], dim=-1)
+
+    s2 = 2.0 * torch.sqrt((1.0 + m11 - m00 - m22).clamp(min=1e-8))
+    q2 = torch.stack([(m01 + m10) / s2, 0.25 * s2, (m12 + m21) / s2, (m02 - m20) / s2], dim=-1)
+
+    s3 = 2.0 * torch.sqrt((1.0 + m22 - m00 - m11).clamp(min=1e-8))
+    q3 = torch.stack([(m02 + m20) / s3, (m12 + m21) / s3, 0.25 * s3, (m10 - m01) / s3], dim=-1)
+
+    q23 = torch.where((m11 >= m22).unsqueeze(-1), q2, q3)
+    q123 = torch.where(((m00 >= m11) & (m00 >= m22)).unsqueeze(-1), q1, q23)
+    q = torch.where((tr > 0.0).unsqueeze(-1), q0, q123)
+    q = q / q.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+
+    if ref_quat is not None:
+        sign = torch.where((q * ref_quat.float()).sum(dim=-1, keepdim=True) < 0.0, -1.0, 1.0)
+        q = q * sign
+    return q
+
+
+def rotmat_delta_to_angvel(R_prev: torch.Tensor, R_next: torch.Tensor, dt: float) -> torch.Tensor:
+    """Differentiable finite-difference world-frame angular velocity from consecutive rotation matrices."""
+    dR = R_next.float() @ R_prev.float().transpose(-1, -2)
+    skew = 0.5 * (dR - dR.transpose(-1, -2))
+    return torch.stack([skew[..., 2, 1], skew[..., 0, 2], skew[..., 1, 0]], dim=-1) / float(dt)
+
+
 def rpy_to_rotmat(rpy: Sequence[float]) -> torch.Tensor:
     """Convert URDF fixed-axis XYZ (roll, pitch, yaw) Euler angles to 3x3 rotation matrix."""
     r, p, y = float(rpy[0]), float(rpy[1]), float(rpy[2])
@@ -102,6 +141,8 @@ class LeftSharpaKukaFK(nn.Module):
         fingertip_offsets: Sequence[Sequence[float]],
         base_pos: Sequence[float] = (0.0, 0.8, 0.0),
         base_quat_xyzw: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        palm_link: str = "iiwa14_link_7",
+        palm_offset: Sequence[float] = (0.0, -0.02, 0.16),
     ):
         super().__init__()
         tree = ET.parse(str(urdf_path))
@@ -148,6 +189,7 @@ class LeftSharpaKukaFK(nn.Module):
 
         for ft_link in fingertip_links:
             visit(ft_link)
+        visit(palm_link)
 
         link_to_node = {name: idx for idx, name in enumerate(needed_links)}
         self.num_nodes = len(needed_links)
@@ -176,6 +218,7 @@ class LeftSharpaKukaFK(nn.Module):
         self.child_ids = child_ids
         self.dof_indices = dof_indices
         self.fingertip_node_ids = [link_to_node[name] for name in fingertip_links]
+        self.palm_node_id = link_to_node[palm_link]
 
         self.register_buffer("base_pos", torch.tensor(base_pos, dtype=torch.float32))
         self.register_buffer("base_rot", quat_xyzw_to_rotmat(torch.tensor(base_quat_xyzw, dtype=torch.float32)))
@@ -183,9 +226,12 @@ class LeftSharpaKukaFK(nn.Module):
         self.register_buffer("p_origins", torch.stack(p_origins, dim=0))
         self.register_buffer("axes", torch.stack(axes, dim=0))
         self.register_buffer("fingertip_offsets", torch.tensor(fingertip_offsets, dtype=torch.float32))
+        self.register_buffer("palm_offset", torch.tensor(palm_offset, dtype=torch.float32))
 
-    def forward(self, q: torch.Tensor) -> torch.Tensor:
-        """Compute world-frame fingertip positions (B, num_fingertips, 3) from joint angles (B, num_dofs)."""
+    def forward_with_palm(
+        self, q: torch.Tensor, ref_palm_quat: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute fingertip positions (B,5,3), palm_center_pos (B,3), palm_rot (B,3,3), palm_quat_xyzw (B,4)."""
         qf = q.float()
         bsz = qf.shape[0]
         rots: List[torch.Tensor] = [None] * self.num_nodes
@@ -220,4 +266,13 @@ class LeftSharpaKukaFK(nn.Module):
             offset = self.fingertip_offsets[k]
             ft_world = poss[node_id] + (rots[node_id] @ offset)
             ft_pos_list.append(ft_world)
-        return torch.stack(ft_pos_list, dim=1)
+        ft_pos = torch.stack(ft_pos_list, dim=1)
+
+        palm_rot = rots[self.palm_node_id]
+        palm_center_pos = poss[self.palm_node_id] + (palm_rot @ self.palm_offset)
+        palm_quat = rotmat_to_quat_xyzw(palm_rot, ref_quat=ref_palm_quat)
+        return ft_pos, palm_center_pos, palm_rot, palm_quat
+
+    def forward(self, q: torch.Tensor) -> torch.Tensor:
+        """Compute world-frame fingertip positions (B, num_fingertips, 3) from joint angles (B, num_dofs)."""
+        return self.forward_with_palm(q)[0]

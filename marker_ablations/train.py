@@ -24,6 +24,7 @@ RELAXED_PPO_VARIANTS = {
     "mlp_relaxed_ppo",
     "mlp_relaxed_horizon",
     "mlp_relaxed_horizon_wm",
+    "mlp_relaxed_horizon_bptt",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_relaxed_horizon",
 }
@@ -31,11 +32,16 @@ HORIZON_GAMMA_VARIANTS = {
     "mlp_horizon_gamma",
     "mlp_relaxed_horizon",
     "mlp_relaxed_horizon_wm",
+    "mlp_relaxed_horizon_bptt",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
 }
+BPTT_VARIANTS = {
+    "mlp_relaxed_horizon_bptt",
+}
 WORLD_MODEL_VARIANTS = {
     "mlp_relaxed_horizon_wm",
+    "mlp_relaxed_horizon_bptt",
 }
 FASTTD3_VARIANTS = {
     "mlp_fasttd3",
@@ -62,6 +68,7 @@ VARIANTS = [
     "mlp_cpo",
     "mlp_relaxed_horizon",
     "mlp_relaxed_horizon_wm",
+    "mlp_relaxed_horizon_bptt",
     "twohot_mixed_reset_relaxed",
     "twohot_mixed_reset_horizon",
     "twohot_mixed_reset_relaxed_horizon",
@@ -171,6 +178,18 @@ def main() -> None:
             "+train.params.config.cpo_awac_gamma=1.0",
             "+train.params.config.cpo_enable_w=False",
         ]
+    elif args.variant in BPTT_VARIANTS:
+        common += [
+            "+train.params.config.wm_bptt_enabled=True",
+            "+train.params.config.wm_bptt_horizon=4",
+            "+train.params.config.wm_bptt_batch_size=1024",
+            "+train.params.config.wm_bptt_steps_per_epoch=2",
+            "+train.params.config.wm_bptt_lr=1e-4",
+            "+train.params.config.wm_bptt_kl_coef=0.5",
+            "+train.params.config.wm_bptt_grad_clip=0.5",
+            "+train.params.config.wm_bptt_warmup_epochs=100",
+            "+train.params.config.wm_bptt_max_wm_val_loss=3.0",
+        ]
 
     if args.variant in RELAXED_PPO_VARIANTS:
         common += [
@@ -251,12 +270,24 @@ def main() -> None:
             meta["mixed_reset"] = dict(prob=0.4, capacity=8192, min_buffer_size=256, min_stable_steps=15)
         elif args.variant in WORLD_MODEL_VARIANTS:
             meta["world_model"] = dict(
-                passive_no_bptt=True,
+                passive_no_bptt=(args.variant not in BPTT_VARIANTS),
                 explicit_state="q(29)+qdot(29)+p_obj(3)+R_obj(rotvec3)+v_obj(3)+w_obj(3)+done(1)",
                 fk="LeftSharpaKukaFK",
                 rollout_horizons=[4, 8, 16, 32],
                 val_fraction="1/8",
             )
+            if args.variant in BPTT_VARIANTS:
+                meta["world_model"]["bptt"] = dict(
+                    horizon=4,
+                    batch_size=1024,
+                    steps_per_epoch=2,
+                    lr=1e-4,
+                    kl_coef=0.5,
+                    grad_clip=0.5,
+                    warmup_epochs=100,
+                    max_wm_val_loss=3.0,
+                    smooth_surrogate_only_in_imagination=True,
+                )
         if args.variant == "mlp_fasttd3_v3":
             meta["fasttd3"] = dict(gamma=0.995, batch_size=16384, num_updates=32, n_step=3, tau=0.05, warmup=30)
         elif args.variant == "mlp_fasttd3_mixed_reset":

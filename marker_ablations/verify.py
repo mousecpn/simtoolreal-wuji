@@ -13,6 +13,7 @@ from .train import (
     HORIZON_GAMMA_VARIANTS,
     FASTTD3_VARIANTS,
     WORLD_MODEL_VARIANTS,
+    BPTT_VARIANTS,
 )
 
 
@@ -96,6 +97,16 @@ def main():
                 assert got is v, f"Expected {k}={v}, got {got}"
             else:
                 assert abs(float(got) - v) < 1e-12, f"Expected {k}={v}, got {got}"
+    elif args.variant in BPTT_VARIANTS:
+        assert ac["config"].pop("wm_bptt_enabled") is True
+        assert int(ac["config"].pop("wm_bptt_horizon")) == 4
+        assert int(ac["config"].pop("wm_bptt_steps_per_epoch")) == 2
+        assert abs(float(ac["config"].pop("wm_bptt_lr")) - 1e-4) < 1e-12
+        assert abs(float(ac["config"].pop("wm_bptt_kl_coef")) - 0.5) < 1e-12
+        assert abs(float(ac["config"].pop("wm_bptt_grad_clip")) - 0.5) < 1e-12
+        for k in ("wm_bptt_batch_size", "wm_bptt_warmup_epochs", "wm_bptt_max_wm_val_loss"):
+            assert k in ac["config"], f"Missing {k}"
+            ac["config"].pop(k)
 
     if args.variant in RELAXED_PPO_VARIANTS:
         assert ac["config"]["mini_epochs"] == 4
@@ -365,6 +376,9 @@ def main():
         assert all(torch.isfinite(val).all() for val in wmc["model"].values() if torch.is_tensor(val))
         wm_tags = [
             "wm/fk_gt_max_err_mm",
+            "wm/palm_gt_max_err_mm",
+            "wm/obs_recon_gt_mae",
+            "wm/states_recon_gt_mae",
             "wm/rew_recon_gt_mae",
             "wm/train_loss",
             "wm/val_1step_loss",
@@ -384,10 +398,24 @@ def main():
             assert vals and all(torch.isfinite(torch.tensor(x.value)) for x in vals), f"Invalid WM tag {tag}"
             wm_summary[tag] = vals[-1].value
         assert wm_summary["wm/fk_gt_max_err_mm"] < 0.2, f"FK error too large: {wm_summary['wm/fk_gt_max_err_mm']} mm"
+        assert wm_summary["wm/palm_gt_max_err_mm"] < 0.5, f"Palm FK error too large: {wm_summary['wm/palm_gt_max_err_mm']} mm"
+        assert wm_summary["wm/obs_recon_gt_mae"] < 1e-2, f"Obs recon GT error too large: {wm_summary['wm/obs_recon_gt_mae']}"
+        assert wm_summary["wm/states_recon_gt_mae"] < 1e-2, f"States recon GT error too large: {wm_summary['wm/states_recon_gt_mae']}"
         assert wm_summary["wm/rew_recon_gt_mae"] < 1e-2, f"Reward recon GT error too large: {wm_summary['wm/rew_recon_gt_mae']}"
         assert any(x.value > 0.0 for x in e.Scalars("wm/train_loss")), "Expected positive wm/train_loss"
         report["world_model_checkpoint"] = str(wm_ckpts[0])
         report["world_model_metrics_last"] = wm_summary
+
+        if args.variant in BPTT_VARIANTS:
+            bptt_tags = ["bptt/active", "bptt/loss", "bptt/imag_return", "bptt/terminal_val", "bptt/kl", "bptt/grad_norm"]
+            bptt_summary = {}
+            for tag in bptt_tags:
+                vals = e.Scalars(tag)
+                assert vals and all(torch.isfinite(torch.tensor(x.value)) for x in vals), f"Invalid BPTT tag {tag}"
+                bptt_summary[tag] = vals[-1].value
+            assert max(x.value for x in e.Scalars("bptt/active")) == 1.0, "BPTT never became active in smoke run"
+            assert bptt_summary["bptt/grad_norm"] > 0.0, f"Expected positive bptt/grad_norm, got {bptt_summary['bptt/grad_norm']}"
+            report["bptt_metrics_last"] = bptt_summary
     (run / "ablation_validation.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

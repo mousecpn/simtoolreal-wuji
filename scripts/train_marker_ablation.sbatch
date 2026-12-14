@@ -16,7 +16,7 @@ runtime=/home/ps2338/.conda/envs/dexanytwist
 python_bin=/home/ps2338/simtoolreal-gym-marker/.venv/bin/python
 variant="${1:?variant required}"
 case "$variant" in
-  simbav2|twohot|twohot_10|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_fasttd3_v3|mlp_fasttd3_mixed_reset|mlp_fasttd3_gamma995|mlp_fasttd3_utd|mlp_cpo|mlp_relaxed_horizon|mlp_relaxed_horizon_wm|twohot_mixed_reset_relaxed|twohot_mixed_reset_horizon|twohot_mixed_reset_relaxed_horizon|mlp_flashsac) ;;
+  simbav2|twohot|twohot_10|twohot_mixed_reset|mlp_envs8192|mlp_relaxed_ppo|mlp_reset_dropped|mlp_horizon_gamma|mlp_fasttd3|mlp_fasttd3_v3|mlp_fasttd3_mixed_reset|mlp_fasttd3_gamma995|mlp_fasttd3_utd|mlp_cpo|mlp_relaxed_horizon|mlp_relaxed_horizon_wm|mlp_relaxed_horizon_bptt|twohot_mixed_reset_relaxed|twohot_mixed_reset_horizon|twohot_mixed_reset_relaxed_horizon|mlp_flashsac) ;;
   *) echo "Unknown variant: $variant" >&2; exit 2 ;;
 esac
 
@@ -65,6 +65,15 @@ case "$variant" in
       +flashsac.batch_size=1024 +flashsac.buffer_size=8192 +flashsac.learning_starts=512 +flashsac.num_updates=4 +flashsac.actor_warmup_epochs=1)
     full_args=(task.env.numEnvs=4096 train.params.config.max_epochs=5000)
     contract_ckpt=()
+    ;;
+  mlp_relaxed_horizon_bptt)
+    smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1
+      train.params.config.expl_coef_block_size=16 train.params.config.minibatch_size=1536
+      train.params.config.central_value_config.minibatch_size=1536
+      ++train.params.config.wm_bptt_warmup_epochs=1 ++train.params.config.wm_bptt_max_wm_val_loss=1e9
+      ++train.params.config.wm_bptt_batch_size=64)
+    full_args=(task.env.numEnvs=24576 train.params.config.max_epochs=5000)
+    contract_ckpt=(--checkpoint-root "$out/smoke")
     ;;
   *)
     smoke_args=(task.env.numEnvs=96 train.params.config.max_epochs=2 train.params.config.save_frequency=1

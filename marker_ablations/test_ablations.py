@@ -14,11 +14,21 @@ from pathlib import Path
 from .kinematics import (
     LeftSharpaKukaFK,
     quat_xyzw_to_rotmat,
+    rotmat_delta_to_angvel,
     rotmat_geodesic_deg,
+    rotmat_to_quat_xyzw,
     rotvec_to_rotmat,
 )
-from .world_model import PhysicsWorldModel, reconstruct_step_reward
+from .world_model import (
+    PhysicsWorldModel,
+    WorldModelTrainer,
+    build_obs_and_state,
+    compute_cur_targets,
+    reconstruct_step_reward,
+    reconstruct_surrogate_reward,
+)
 from .train import (
+    BPTT_VARIANTS,
     FASTTD3_VARIANTS,
     HORIZON_GAMMA_VARIANTS,
     WORLD_MODEL_VARIANTS,
@@ -670,5 +680,240 @@ class Tests(unittest.TestCase):
         self.assertIn("mlp_relaxed_horizon_wm", WORLD_MODEL_VARIANTS)
         self.assertIn("mlp_relaxed_horizon_wm", RELAXED_PPO_VARIANTS)
         self.assertIn("mlp_relaxed_horizon_wm", HORIZON_GAMMA_VARIANTS)
+
+    def test_bptt_components_and_actor_update_gradients(self):
+        import tempfile, xml.etree.ElementTree as ET
+
+        torch.manual_seed(123)
+        # 1. rotmat_to_quat_xyzw round-trip across all Shepperd branches + finite grads
+        axes_angles = torch.tensor(
+            [
+                [0.1, -0.2, 0.3],
+                [3.14, 0.0, 0.0],
+                [0.0, 3.14, 0.0],
+                [0.0, 0.0, 3.14],
+                [-1.1, 2.2, -0.7],
+            ],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        R = rotvec_to_rotmat(axes_angles)
+        q_xyzw = rotmat_to_quat_xyzw(R)
+        R_rt = quat_xyzw_to_rotmat(q_xyzw)
+        torch.testing.assert_close(R_rt, R, atol=1e-4, rtol=1e-4)
+        (q_xyzw[:, 0] + 2.0 * q_xyzw[:, 1] - 0.5 * q_xyzw[:, 2]).sum().backward()
+        self.assertTrue(torch.isfinite(axes_angles.grad).all())
+        self.assertGreater(float(axes_angles.grad.abs().sum()), 0.0)
+
+        w_ang = rotmat_delta_to_angvel(torch.eye(3).expand(2, 3, 3), R[:2].detach(), dt=0.05)
+        self.assertEqual(w_ang.shape, (2, 3))
+        self.assertTrue(torch.isfinite(w_ang).all())
+
+        # 2. LeftSharpaKukaFK.forward_with_palm shapes & gradients
+        root = Path(__file__).resolve().parents[1]
+        urdf = root / "assets/urdf/kuka_sharpa_description/iiwa14_left_sharpa_adjusted_restricted.urdf"
+        dof_names = [j.attrib["name"] for j in ET.parse(urdf).getroot().findall("joint") if j.attrib["type"] != "fixed"]
+        ft_links = ["left_index_DP", "left_middle_DP", "left_ring_DP", "left_thumb_DP", "left_pinky_DP"]
+        fk = LeftSharpaKukaFK(urdf, dof_names, ft_links, [[0.02, 0.002, 0.0]] * 5)
+        q_fk = torch.randn(3, 29, requires_grad=True)
+        ft_p, palm_p, palm_r, palm_q = fk.forward_with_palm(q_fk)
+        self.assertEqual(ft_p.shape, (3, 5, 3))
+        self.assertEqual(palm_p.shape, (3, 3))
+        self.assertEqual(palm_r.shape, (3, 3, 3))
+        self.assertEqual(palm_q.shape, (3, 4))
+        (palm_p.sum() + palm_q.sum()).backward()
+        self.assertTrue(torch.isfinite(q_fk.grad).all())
+        self.assertGreater(float(q_fk.grad[:, :7].abs().sum()), 0.0)
+
+        # 3. compute_cur_targets relative/absolute + grads wrt actions
+        q_min = torch.full((29,), -2.0)
+        q_max = torch.full((29,), 2.0)
+        q0 = torch.full((4, 29), 0.1)
+        prev_t = torch.full((4, 29), -0.2)
+        for use_rel in (True, False):
+            act = torch.zeros(4, 29, requires_grad=True)
+            ct = compute_cur_targets(act, q0, prev_t, q_min, q_max, use_rel, 1.5, 0.05, 0.1, 0.1)
+            base = q0[:, :7] if use_rel else prev_t[:, :7]
+            torch.testing.assert_close(ct[:, :7], 0.1 * base + 0.9 * prev_t[:, :7], atol=1e-6, rtol=1e-6)
+            torch.testing.assert_close(ct[:, 7:], 0.1 * torch.zeros(4, 22) + 0.9 * prev_t[:, 7:], atol=1e-6, rtol=1e-6)
+            ct.sum().backward()
+            self.assertGreater(float(act.grad.abs().min()), 0.0)
+
+        # 4. reconstruct_surrogate_reward differentiable wrt p_obj, r_obj, ft_pos
+        qd_s = torch.zeros(4, 29, requires_grad=True)
+        p_s = torch.tensor([[0.0, 0.0, 0.72]] * 4, requires_grad=True)
+        rv_s = torch.tensor([[0.2, -0.1, 0.3]] * 4, requires_grad=True)
+        r_s = rotvec_to_rotmat(rv_s)
+        ft_s = torch.zeros(4, 5, 3, requires_grad=True)
+        hist_s = {
+            "lifted_soft": torch.full((4,), 0.2),
+            "closest_ft": torch.full((4, 5), 1.0),
+            "closest_kpt": torch.full((4,), 2.0),
+            "near_goal_steps": torch.zeros(4, dtype=torch.long),
+            "success_tolerance": torch.full((4,), 0.075),
+        }
+        scales_s = {
+            "distance_delta_rew_scale": 50.0,
+            "lifting_rew_scale": 3.0,
+            "lifting_bonus": 300.0,
+            "lifting_bonus_threshold": 0.15,
+            "keypoint_rew_scale": 100.0,
+            "kuka_actions_penalty_scale": 0.001,
+            "hand_actions_penalty_scale": 0.001,
+            "object_lin_vel_penalty_scale": 0.0,
+            "object_ang_vel_penalty_scale": 0.0,
+            "reach_goal_bonus": 1000.0,
+            "success_steps": 10.0,
+            "keypoint_scale": 1.5,
+            "finger_rew_coeffs": torch.ones(4, 5),
+        }
+        rew_s, _ = reconstruct_surrogate_reward(
+            qd_s,
+            p_s,
+            r_s,
+            torch.zeros(4, 3),
+            torch.zeros(4, 3),
+            ft_s,
+            hist_s,
+            torch.tensor([[0.0, 0.0, 0.85]] * 4),
+            torch.eye(3).expand(4, 3, 3),
+            torch.full((4,), 0.63),
+            torch.eye(3, 3).unsqueeze(0).expand(4, 3, 3)[:, :4],
+            scales_s,
+        )
+        rew_s.sum().backward()
+        for t in (p_s, rv_s, ft_s):
+            self.assertTrue(torch.isfinite(t.grad).all())
+            self.assertGreater(float(t.grad.abs().sum()), 0.0)
+
+        # 5. End-to-end mock BPTT update updates actor only, leaves WM and critic frozen
+        obs_list = ["joint_pos", "joint_vel", "prev_action_targets", "palm_pos", "palm_rot", "object_rot", "fingertip_pos_rel_palm", "keypoints_rel_palm", "keypoints_rel_goal", "object_scales"]
+        state_list = ["joint_pos", "joint_vel", "prev_action_targets", "palm_pos", "palm_rot", "palm_vel", "object_rot", "object_vel", "fingertip_pos_rel_palm", "keypoints_rel_palm", "keypoints_rel_goal", "object_scales", "closest_keypoint_max_dist", "closest_fingertip_dist", "lifted_object", "progress", "successes", "reward"]
+
+        class DummyEnv:
+            num_envs = 8
+            device = torch.device("cpu")
+            joint_names = dof_names
+            fingertips = ft_links
+            fingertip_offsets = torch.tensor([[[0.02, 0.002, 0.0]] * 5])
+            palm_offset = [0.0, -0.02, 0.16]
+            arm_hand_dof_lower_limits = q_min
+            arm_hand_dof_upper_limits = q_max
+            use_relative_control = False
+            hand_dof_speed_scale = 1.5
+            dt = 0.05
+            control_dt = 0.05
+            arm_moving_average = 0.1
+            hand_moving_average = 0.1
+            clamp_abs_observations = 10.0
+            object_keypoint_offsets_fixed_size = torch.zeros(8, 4, 3)
+            finger_rew_coeffs = torch.ones(8, 5)
+            distance_delta_rew_scale = 50.0
+            lifting_rew_scale = 3.0
+            lifting_bonus = 300.0
+            lifting_bonus_threshold = 0.15
+            keypoint_rew_scale = 100.0
+            kuka_actions_penalty_scale = 0.001
+            hand_actions_penalty_scale = 0.001
+            object_lin_vel_penalty_scale = 0.0
+            object_ang_vel_penalty_scale = 0.0
+            reach_goal_bonus = 1000.0
+            success_steps = 10.0
+            keypoint_scale = 1.5
+            cfg = {"env": {"asset": {"robot": "urdf/kuka_sharpa_description/iiwa14_left_sharpa_adjusted_restricted.urdf"}}}
+            _wm_env_ids = torch.arange(8)
+            _wm_num_envs = 8
+
+        DummyEnv.obs_list = obs_list
+        DummyEnv.state_list = state_list
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            trainer = WorldModelTrainer(
+                DummyEnv(),
+                horizon_length=4,
+                experiment_dir=Path(tmpd),
+                save_frequency=1,
+                bptt_cfg=dict(enabled=True, horizon=2, batch_size=4, steps_per_epoch=1, lr=1e-2, kl_coef=0.5, grad_clip=0.5, warmup_epochs=1, max_wm_val_loss=1e9),
+            )
+            trainer.last_val_loss = 0.1
+
+            class MockA2CNet(nn.Module):
+                def __init__(self, in_dim, is_actor):
+                    super().__init__()
+                    self.fc = nn.Linear(in_dim, 64)
+                    self.head = nn.Linear(64, 29 if is_actor else 1)
+                    self.logstd = nn.Parameter(torch.zeros(29))
+                def forward(self, d):
+                    h = torch.tanh(self.fc(d["obs"]))
+                    if self.head.out_features == 29:
+                        return self.head(h), self.logstd.unsqueeze(0).expand(h.shape[0], -1), None, None
+                    return self.head(h), None
+
+            class MockNetWrapper(nn.Module):
+                def __init__(self, in_dim, is_actor):
+                    super().__init__()
+                    self.normalize_input = True
+                    self.normalize_value = not is_actor
+                    self.running_mean_std = RunningMeanStd((in_dim,))
+                    if self.normalize_value:
+                        self.value_mean_std = RunningMeanStd((1,))
+                    self.a2c_network = MockA2CNet(in_dim, is_actor)
+
+            class MockAgent:
+                intr_reward_coef_embd = None
+                model = MockNetWrapper(140, is_actor=True)
+                central_value_net = type("CV", (), {"model": MockNetWrapper(162, is_actor=False)})()
+
+            agent = MockAgent()
+            win = {
+                "q": torch.zeros(4, 8, 29),
+                "q_dot": torch.zeros(4, 8, 29),
+                "p_obj": torch.tensor([0.0, 0.0, 0.70]).expand(4, 8, 3).clone(),
+                "q_obj": torch.tensor([0.0, 0.0, 0.0, 1.0]).expand(4, 8, 4).clone(),
+                "v_obj": torch.zeros(4, 8, 3),
+                "w_obj": torch.zeros(4, 8, 3),
+                "prev_targets": torch.zeros(4, 8, 29),
+                "palm_pos": torch.zeros(4, 8, 3),
+                "palm_rot": torch.tensor([0.0, 0.0, 0.0, 1.0]).expand(4, 8, 4).clone(),
+                "palm_vel": torch.zeros(4, 8, 6),
+                "obj_scales": torch.ones(4, 8, 3),
+                "obj_scales_obs": torch.ones(4, 8, 3),
+                "kpt_offsets_obs": torch.zeros(4, 8, 4, 3),
+                "table_z": torch.full((4, 8), 0.38),
+                "obj_init_z": torch.full((4, 8), 0.63),
+                "goal_pose": torch.tensor([0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 1.0]).expand(4, 8, 7).clone(),
+                "tol": torch.full((4,), 0.075),
+                "pre_lifted": torch.zeros(4, 8, dtype=torch.bool),
+                "pre_closest_ft": torch.full((4, 8, 5), 0.2),
+                "pre_closest_kpt": torch.full((4, 8), 0.2),
+                "pre_near_steps": torch.zeros(4, 8, dtype=torch.long),
+                "pre_progress": torch.ones(4, 8),
+                "pre_successes": torch.zeros(4, 8),
+                "pre_rew": torch.zeros(4, 8),
+                "next_done": torch.zeros(4, 8, dtype=torch.bool),
+                "next_goal_reset": torch.zeros(4, 8, dtype=torch.bool),
+            }
+            wm_before = [p.detach().clone() for p in trainer.model.parameters()]
+            cv_before = [p.detach().clone() for p in agent.central_value_net.model.parameters()]
+            actor_before = [p.detach().clone() for p in agent.model.a2c_network.parameters()]
+            logged = {}
+            writer = type("W", (), {"add_scalar": lambda self_, k, v, f: logged.__setitem__(k, v)})()
+
+            trainer.bptt_actor_update(agent, win, epoch=2, frame=100, writer=writer)
+            self.assertEqual(logged.get("bptt/active"), 1.0)
+            self.assertGreater(logged.get("bptt/grad_norm", 0.0), 0.0)
+            for b, a in zip(wm_before, trainer.model.parameters()):
+                torch.testing.assert_close(b, a)
+                self.assertTrue(a.requires_grad)
+            for b, a in zip(cv_before, agent.central_value_net.model.parameters()):
+                torch.testing.assert_close(b, a)
+                self.assertTrue(a.requires_grad)
+            self.assertTrue(any((b - a).abs().max().item() > 0.0 for b, a in zip(actor_before, agent.model.a2c_network.parameters())))
+
+        self.assertIn("mlp_relaxed_horizon_bptt", VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_bptt", BPTT_VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_bptt", WORLD_MODEL_VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_bptt", RELAXED_PPO_VARIANTS)
+        self.assertIn("mlp_relaxed_horizon_bptt", HORIZON_GAMMA_VARIANTS)
 
 if __name__=='__main__':unittest.main()
